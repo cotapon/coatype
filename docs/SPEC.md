@@ -29,7 +29,7 @@
 
 ## 概要
 
-macOS 向けメニューバーアプリ。ショートカットキーを押している間（Push-to-Talk）またはトグル操作でマイクから音声を録音し、OpenAI 互換 STTの Whisper API でテキストに変換してアクティブなアプリケーションに直接入力する。
+macOS 向けメニューバーアプリ。ショートカットキーを押している間（Push-to-Talk）またはトグル操作でマイクから音声を録音し、cotapon ML プラットフォームの Whisper API でテキストに変換してアクティブなアプリケーションに直接入力する。
 
 | 項目 | 値 |
 |---|---|
@@ -73,7 +73,7 @@ macOS 向けメニューバーアプリ。ショートカットキーを押し�
 └─────────────────────────────────────────────────────────┘
          │ HTTPS multipart/form-data
          ▼
-  OpenAI-compatible STT (Whisper API)
+  cotapon ML Platform (Whisper API)
 ```
 
 ### ファイル構成

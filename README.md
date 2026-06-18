@@ -9,7 +9,7 @@
 ## 機能
 
 - **Push-to-Talk / Toggle** — ショートカットキー長押しまたはトグルで録音
-- **whisper-large-v3** — OpenAI 互換 STTのWhisper APIによる高精度文字起こし
+- **whisper-large-v3** — cotapon MLプラットフォームのWhisper APIによる高精度文字起こし
 - **英語翻訳モード** — `/v1/audio/translations` エンドポイントで日本語→英語翻訳
 - **カスタム辞書** — 完全一致文字列置換（常時）＋オプションLLM補正
 - **テキスト挿入** — クリップボード経由（Cmd+V）で日本語・絵文字含む全文字に対応
@@ -227,4 +227,4 @@ Keychain に保存後、アプリを再起動せずにすぐ使えます (in-mem
 
 ### API エラー
 
-→ `COATYPE_API_KEY` または Keychain のキーが正しいか確認。VPN/ネットワークがSTT APIに到達できるか確認。
+→ `COATYPE_API_KEY` または Keychain のキーが正しいか確認。VPN/ネットワークがcotapon内部APIに到達できるか確認。
