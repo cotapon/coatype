@@ -29,7 +29,7 @@
 
 ## 概要
 
-macOS 向けメニューバーアプリ。ショートカットキーを押している間（Push-to-Talk）またはトグル操作でマイクから音声を録音し、cotapon ML プラットフォームの Whisper API でテキストに変換してアクティブなアプリケーションに直接入力する。
+macOS 向けメニューバーアプリ。ショートカットキーを押している間（Push-to-Talk）またはトグル操作でマイクから音声を録音し、Whisper API でテキストに変換してアクティブなアプリケーションに直接入力する。
 
 | 項目 | 値 |
 |---|---|
@@ -39,7 +39,7 @@ macOS 向けメニューバーアプリ。ショートカットキーを押し�
 | フレームワーク | Tauri v2 |
 | フロントエンド | React 18 + Vite |
 | バックエンド | Rust (stable) |
-| Whisper エンドポイント | `https://stt.example.com` |
+| Whisper エンドポイント | (ユーザーが設定。環境変数 `COATYPE_API_BASE` または Settings の API Base URL にて指定) |
 | Whisper モデル | `whisper-large-v3` |
 
 ---
@@ -73,7 +73,7 @@ macOS 向けメニューバーアプリ。ショートカットキーを押し�
 └─────────────────────────────────────────────────────────┘
          │ HTTPS multipart/form-data
          ▼
-  cotapon ML Platform (Whisper API)
+  Whisper API
 ```
 
 ### ファイル構成
@@ -419,7 +419,7 @@ Tauri の `WebviewWindow::show()` は内部で `[NSWindow makeKeyAndOrderFront:]
   "trigger_mode": "push_to_talk",
   "translate_mode": false,
   "llm_correct": false,
-  "api_base": "https://stt.example.com"
+  "api_base": ""
 }
 ```
 
