@@ -118,7 +118,7 @@ impl Default for Settings {
 
 impl Settings {
     fn default_base() -> String {
-        "https://stt.example.com".to_string()
+        String::new()
     }
 
     fn migrate_legacy(&mut self) {

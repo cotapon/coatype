@@ -39,7 +39,7 @@ macOS 向けメニューバーアプリ。ショートカットキーを押し�
 | フレームワーク | Tauri v2 |
 | フロントエンド | React 18 + Vite |
 | バックエンド | Rust (stable) |
-| Whisper エンドポイント | `https://stt.example.com` |
+| Whisper エンドポイント | (ユーザーが設定。環境変数 `COATYPE_API_BASE` または Settings の API Base URL にて指定) |
 | Whisper モデル | `whisper-large-v3` |
 
 ---
@@ -419,7 +419,7 @@ Tauri の `WebviewWindow::show()` は内部で `[NSWindow makeKeyAndOrderFront:]
   "trigger_mode": "push_to_talk",
   "translate_mode": false,
   "llm_correct": false,
-  "api_base": "https://stt.example.com"
+  "api_base": ""
 }
 ```
 
