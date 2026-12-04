@@ -3,15 +3,16 @@
 use coatype_lib::api::whisper::WhisperClient;
 use coatype_lib::audio::recorder::Recorder;
 use coatype_lib::commands::{
-    bindings_to_registered, ActiveShortcut, DictPath, ListenerBindings, ListenerPaused,
-    ListenerState, MicTest, SettingsPath, ShowOverlay,
+    bindings_to_registered, ActiveShortcut, DictPath, DoubleTapHandsFree, ListenerBindings,
+    ListenerPaused, ListenerState, MicTest, SettingsPath, ShowOverlay,
 };
 use coatype_lib::config::settings::Settings;
 use coatype_lib::dictionary::replace::Dictionary;
 use coatype_lib::history::store::HistoryStore;
 use coatype_lib::pipeline::{CurrentTask, Pipeline};
 use coatype_lib::secrets::keychain::{self, ACCOUNT_COMMON};
-use coatype_lib::shortcut::listener::{self, RecordMode, ShortcutEvent};
+use coatype_lib::shortcut::listener::{self, ShortcutEvent};
+use coatype_lib::shortcut::state::{Config as TapConfig, Effect, Input as TapInput, TapMachine};
 use coatype_lib::util::lock_or_recover;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -89,6 +90,9 @@ fn main() {
             let show_overlay_arc = Arc::new(AtomicBool::new(settings.show_overlay));
             app.manage(ShowOverlay(show_overlay_arc.clone()));
 
+            let double_tap_hands_free_arc = Arc::new(AtomicBool::new(settings.double_tap_hands_free));
+            app.manage(DoubleTapHandsFree(double_tap_hands_free_arc.clone()));
+
             app.manage(MicTest(Mutex::new(Recorder::new())));
 
             // 設定ウィンドウの × は閉じる代わりに隠す
@@ -156,39 +160,38 @@ fn main() {
             let prev_pid = prev_app_pid.clone();
 
             let show_overlay_for_task = show_overlay_arc.clone();
+            let double_tap_for_task = double_tap_hands_free_arc.clone();
             tauri::async_runtime::spawn(async move {
-                // HandsFree バインドのトグル状態を main ループで管理
-                let mut is_recording = false;
+                // PTT ダブルタップ → ハンズフリー確定 の状態機械。
+                // HandsFree バインド (別キー・トグル型) もこの機械が一元管理する。
+                let mut machine = TapMachine::new();
 
                 loop {
-                    let Some(ev) = rx.recv().await else { break };
-                    match ev {
-                        ShortcutEvent::StartRecording { ref mode, .. } => {
-                            tracing::info!(
-                                "shortcut: StartRecording mode={:?} is_recording={}",
-                                mode,
-                                is_recording
-                            );
-                            let should_start = match mode {
-                                RecordMode::PushToTalk => true,
-                                RecordMode::HandsFree => {
-                                    if is_recording {
-                                        // トグルオフ: 処理を開始
-                                        is_recording = false;
-                                        spawn_stop_and_process(
-                                            &pipeline_clone,
-                                            &handle,
-                                            lock_or_recover(&prev_pid).take(),
-                                            show_overlay_for_task.load(Ordering::Relaxed),
-                                        );
-                                        false
-                                    } else {
-                                        true
-                                    }
-                                }
-                            };
+                    let cfg = TapConfig {
+                        double_tap_enabled: double_tap_for_task.load(Ordering::Relaxed),
+                        ..TapConfig::default()
+                    };
 
-                            if should_start {
+                    // ダブルタップ猶予切れ / 録音上限時間 のタイマーを待ちつつキー入力を受ける
+                    let input = match machine.next_timer(cfg) {
+                        Some((deadline, timer_input)) => tokio::select! {
+                            ev = rx.recv() => match ev {
+                                Some(e) => to_tap_input(e),
+                                None => break,
+                            },
+                            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                                timer_input
+                            }
+                        },
+                        None => match rx.recv().await {
+                            Some(e) => to_tap_input(e),
+                            None => break,
+                        },
+                    };
+
+                    for effect in machine.handle(input, std::time::Instant::now(), cfg) {
+                        match effect {
+                            Effect::StartRecording => {
                                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                                 {
                                     *lock_or_recover(&prev_pid) =
@@ -211,7 +214,6 @@ fn main() {
                                 });
                                 match pipeline_clone.start(Some(on_level)) {
                                     Ok(()) => {
-                                        is_recording = true;
                                         let _ = handle.emit("recording-state", "started");
                                         if show_overlay_for_task.load(Ordering::Relaxed) {
                                             show_overlay_panel(&handle);
@@ -220,25 +222,32 @@ fn main() {
                                     Err(e) => {
                                         tracing::error!("record start error: {e}");
                                         let _ = handle.emit("error", format!("録音開始失敗: {e}"));
+                                        // pipeline が実際には録音を開始していないため、機械を
+                                        // Idle に戻して以後の Release/GraceTimeout の誤発火を防ぐ。
+                                        machine.reset();
+                                        // 後続の EmitHandsFree 等で録音していない状態を
+                                        // UI に通知しないよう、残りの effect は捨てる。
+                                        break;
                                     }
                                 }
                             }
-                        }
-                        ShortcutEvent::StopRecording { .. } => {
-                            is_recording = false;
-                            spawn_stop_and_process(
-                                &pipeline_clone,
-                                &handle,
-                                lock_or_recover(&prev_pid).take(),
-                                show_overlay_for_task.load(Ordering::Relaxed),
-                            );
-                        }
-                        ShortcutEvent::Cancel => {
-                            is_recording = false;
-                            pipeline_clone.cancel();
-                            let _ = handle.emit("recording-state", "idle");
-                            if let Some(w) = handle.get_webview_window("overlay") {
-                                let _ = w.hide();
+                            Effect::StopAndProcess => {
+                                spawn_stop_and_process(
+                                    &pipeline_clone,
+                                    &handle,
+                                    lock_or_recover(&prev_pid).take(),
+                                    show_overlay_for_task.load(Ordering::Relaxed),
+                                );
+                            }
+                            Effect::CancelRecording => {
+                                pipeline_clone.cancel();
+                                let _ = handle.emit("recording-state", "idle");
+                                if let Some(w) = handle.get_webview_window("overlay") {
+                                    let _ = w.hide();
+                                }
+                            }
+                            Effect::EmitHandsFree => {
+                                let _ = handle.emit("recording-state", "hands_free");
                             }
                         }
                     }
@@ -362,6 +371,14 @@ fn show_overlay_panel(handle: &tauri::AppHandle) {
             let _ = w.show();
         }
     });
+}
+
+fn to_tap_input(ev: ShortcutEvent) -> TapInput {
+    match ev {
+        ShortcutEvent::StartRecording { binding_id, mode } => TapInput::Press { binding_id, mode },
+        ShortcutEvent::StopRecording { binding_id } => TapInput::Release { binding_id },
+        ShortcutEvent::Cancel => TapInput::Cancel,
+    }
 }
 
 fn spawn_stop_and_process(

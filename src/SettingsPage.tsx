@@ -564,6 +564,12 @@ function GeneralPane({
             isSelected={settings.show_overlay}
             onChange={(v) => set({ show_overlay: v })}
           />
+          <OptionRow
+            title="録音キー2回押しでハンズフリー"
+            description="録音キーを素早く2回押すと、キーを離しても録音を継続します。もう一度押すと停止します"
+            isSelected={settings.double_tap_hands_free}
+            onChange={(v) => set({ double_tap_hands_free: v })}
+          />
         </Panel>
       </Section>
 

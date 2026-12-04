@@ -25,6 +25,8 @@ export interface Settings {
   translate_model: string | null;
   stt: ProviderConfig;
   show_overlay: boolean;
+  /** 録音キーを素早く2回押すとキーを離しても録音を継続する (ハンズフリー確定)。 */
+  double_tap_hands_free: boolean;
   /** 選択中の入力デバイス名。null ならシステムのデフォルトマイクを使う。 */
   input_device?: string | null;
 }

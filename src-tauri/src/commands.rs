@@ -22,6 +22,7 @@ pub struct ListenerState(pub Arc<Mutex<ActiveShortcut>>);
 pub struct ListenerBindings(pub Arc<Mutex<Vec<RegisteredBinding>>>);
 pub struct ListenerPaused(pub Arc<AtomicBool>);
 pub struct ShowOverlay(pub Arc<AtomicBool>);
+pub struct DoubleTapHandsFree(pub Arc<AtomicBool>);
 
 pub struct SettingsPath(pub PathBuf);
 pub struct DictPath(pub PathBuf);
@@ -43,6 +44,7 @@ pub async fn save_settings(
     pipeline: State<'_, Arc<Pipeline>>,
     bindings_state: State<'_, ListenerBindings>,
     show_overlay_state: State<'_, ShowOverlay>,
+    double_tap_hands_free_state: State<'_, DoubleTapHandsFree>,
 ) -> Result<(), String> {
     settings.save(&path.0).map_err(|e| e.to_string())?;
     let p: &Pipeline = &pipeline;
@@ -60,6 +62,10 @@ pub async fn save_settings(
     show_overlay_state
         .0
         .store(settings.show_overlay, Ordering::Relaxed);
+
+    double_tap_hands_free_state
+        .0
+        .store(settings.double_tap_hands_free, Ordering::Relaxed);
 
     Ok(())
 }

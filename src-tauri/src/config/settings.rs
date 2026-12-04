@@ -56,6 +56,9 @@ pub struct Settings {
     pub stt: ProviderConfig,
     #[serde(default = "default_true")]
     pub show_overlay: bool,
+    /// PTT キーのダブルタップでハンズフリーモードに入る機能の有効/無効。
+    #[serde(default = "default_true")]
+    pub double_tap_hands_free: bool,
     // 旧 api_base フィールドの読み取り専用エイリアス
     #[serde(default, rename = "api_base", skip_serializing_if = "Option::is_none")]
     pub legacy_api_base: Option<String>,
@@ -158,6 +161,7 @@ impl Default for Settings {
                 auth_kind: AuthKind::Bearer,
             },
             show_overlay: true,
+            double_tap_hands_free: true,
             legacy_api_base: None,
             shortcut: None,
             trigger_mode: None,
@@ -324,6 +328,16 @@ mod tests {
         } else {
             assert_eq!(s.bindings[0].combo, "leftmeta+v");
         }
+    }
+
+    #[test]
+    fn double_tap_hands_free_defaults_to_true_when_missing() {
+        let json = r#"{
+            "language": "ja",
+            "translate_mode": false
+        }"#;
+        let s: Settings = serde_json::from_str(json).unwrap();
+        assert!(s.double_tap_hands_free);
     }
 
     #[test]

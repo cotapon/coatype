@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { Spinner } from "@heroui/react";
 import "./overlay.css";
 
-type RecordingState = "started" | "processing" | "idle";
+type RecordingState = "started" | "hands_free" | "processing" | "idle";
 
 const WAVE_WIDTH = 132;
 // processing 状態の Spinner(sm) = size-4 = 16px に高さを合わせ、状態遷移時のピルの高さ変化をなくす。
@@ -120,9 +120,15 @@ export function StatusOverlay() {
 
   return (
     <div className="flex select-none items-center gap-2 rounded-[20px] bg-[rgba(20,20,20,0.82)] px-4 py-2 text-[13px] font-medium tracking-wide text-white backdrop-blur-md">
-      {state === "started" && (
+      {(state === "started" || state === "hands_free") && (
         <>
-          <span className="rec-dot h-2 w-2 shrink-0 rounded-full bg-[#ff3b30]" />
+          {/* ハンズフリー確定中はオレンジに変えて、キーを離しても録音継続中だと分かるようにする。
+              オーバーレイは 220×60 固定・overflow:hidden (overlay.css) のため文言は追加しない。 */}
+          <span
+            className={`rec-dot h-2 w-2 shrink-0 rounded-full ${
+              state === "hands_free" ? "bg-[#ff9500]" : "bg-[#ff3b30]"
+            }`}
+          />
           <Waveform active />
         </>
       )}
