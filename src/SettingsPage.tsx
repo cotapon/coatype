@@ -167,12 +167,33 @@ export function SettingsPage() {
     const ul2 = listen<string>("error", (e) => {
       flash("error", e.payload);
     });
+    // 権限付与後にリスナーが自動復帰した / 再試行に失敗した、の通知
+    const ul3 = listen<string>("shortcut-status", () => {
+      refreshListenerState();
+      checkAccessibility().then(setAccessibilityOk).catch(console.error);
+    });
 
     return () => {
       ul1.then((fn) => fn());
       ul2.then((fn) => fn());
+      ul3.then((fn) => fn());
     };
   }, []);
+
+  // アクセシビリティ未許可の間は定期的に再確認し、許可されたら警告を自動で消す
+  // (「再確認」ボタンを押さなくても反映されるように)。
+  useEffect(() => {
+    if (accessibilityOk) return;
+    const t = window.setInterval(() => {
+      checkAccessibility()
+        .then((ok) => {
+          setAccessibilityOk(ok);
+          if (ok) refreshListenerState();
+        })
+        .catch(console.error);
+    }, 2000);
+    return () => window.clearInterval(t);
+  }, [accessibilityOk]);
 
   useEffect(() => {
     if (pane === "history")
@@ -479,7 +500,10 @@ function GeneralPane({
             <Alert.Title>アクセシビリティ権限が必要です</Alert.Title>
             <Alert.Description>
               グローバルショートカットを使うには「システム設定 → プライバシーとセキュリティ →
-              アクセシビリティ」で CoAType を許可してください。
+              アクセシビリティ」で CoAType を許可してください。許可すると自動で有効になります。
+              オンにしても反映されない場合は、一覧の CoAType
+              を「−」で削除してから追加し直してください
+              (アプリを入れ替えた後は古い許可が新しいアプリに引き継がれないことがあります)。
             </Alert.Description>
             <div className="mt-2 flex gap-2">
               <Button size="sm" variant="secondary" onPress={() => openAccessibilitySettings()}>
@@ -730,6 +754,19 @@ function StatusCard({
 }) {
   const [testState, setTestState] = useState<TestState>("idle");
   const [testResult, setTestResult] = useState<string | null>(null);
+  // 文字起こし待ちの経過秒数。応答しない STT サーバーで「終わらないスピナー」に
+  // 見えないよう、待ち時間を表示してキャンセルできるようにする。
+  const [elapsed, setElapsed] = useState(0);
+  // キャンセル後に遅れて返ってきた結果を捨てるための世代番号
+  const testGen = useRef(0);
+
+  useEffect(() => {
+    if (testState !== "transcribing") return;
+    setElapsed(0);
+    const started = Date.now();
+    const t = window.setInterval(() => setElapsed(Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => window.clearInterval(t);
+  }, [testState]);
 
   const handleTest = async () => {
     if (testState === "idle") {
@@ -743,17 +780,28 @@ function StatusCard({
         onError(`録音テスト開始に失敗: ${e}`);
       }
     } else if (testState === "recording") {
+      const gen = ++testGen.current;
       setTestState("transcribing");
       try {
         const text = await stopTestRecording();
-        setTestResult(text);
+        if (gen === testGen.current) setTestResult(text);
       } catch (e) {
-        onError(`録音テストに失敗: ${e}`);
+        if (gen === testGen.current) onError(`録音テストに失敗: ${e}`);
       } finally {
-        await setListenerPaused(false).catch(() => {});
-        setTestState("idle");
+        if (gen === testGen.current) {
+          await setListenerPaused(false).catch(() => {});
+          setTestState("idle");
+        }
       }
     }
+  };
+
+  // 文字起こし待ちを打ち切る。バックエンドの STT 呼び出しはタイムアウトで終わるが、
+  // テストは履歴保存も挿入もしないので結果を待たずに UI を戻してよい。
+  const handleCancelTest = () => {
+    testGen.current++;
+    setListenerPaused(false).catch(() => {});
+    setTestState("idle");
   };
 
   // 録音テスト中はリスナー状態に関わらずテスト用の表示を優先する
@@ -770,8 +818,11 @@ function StatusCard({
     subtitle = "もう一度「停止」を押すと文字起こしします";
   } else if (transcribing) {
     dotClass = "bg-warning";
-    title = "文字起こし中…";
-    subtitle = "STT で音声を処理しています";
+    title = `文字起こし中… ${elapsed}秒`;
+    subtitle =
+      elapsed >= 15
+        ? "STT サーバーの応答に時間がかかっています。キャンセルしてエンドポイント設定を確認できます"
+        : "STT で音声を処理しています";
   } else if (listenerState?.status === "tap_failed") {
     dotClass = "bg-danger";
     title = "リスナー停止";
@@ -797,21 +848,19 @@ function StatusCard({
           <div className="text-lg font-bold text-foreground">{title}</div>
           <div className="truncate text-sm text-muted">{subtitle}</div>
         </div>
-        <Button
-          variant="secondary"
-          className="shrink-0 gap-1.5"
-          onPress={handleTest}
-          isDisabled={transcribing}
-        >
-          {transcribing ? (
+        {transcribing ? (
+          <Button variant="secondary" className="shrink-0 gap-1.5" onPress={handleCancelTest}>
             <Spinner size="sm" color="current" />
-          ) : (
+            キャンセル
+          </Button>
+        ) : (
+          <Button variant="secondary" className="shrink-0 gap-1.5" onPress={handleTest}>
             <span className="text-accent">
               <IconWaveform className="size-4" />
             </span>
-          )}
-          {recording ? "停止" : "録音テスト"}
-        </Button>
+            {recording ? "停止" : "録音テスト"}
+          </Button>
+        )}
       </div>
 
       <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-3">

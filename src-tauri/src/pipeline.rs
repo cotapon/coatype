@@ -1,12 +1,12 @@
 use crate::api::whisper::WhisperClient;
-use crate::audio::recorder::{LevelCb, Recorder};
+use crate::audio::recorder::{LevelCb, Recorder, STT_SAMPLE_RATE};
 use crate::config::settings::ProviderConfig;
 use crate::dictionary::replace::Dictionary;
 use crate::history::store::HistoryStore;
 use crate::util::lock_or_recover;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
 pub struct CurrentTask {
@@ -148,11 +148,7 @@ impl Pipeline {
 
         tracing::info!("stt: request (translate={translate}, language={language})");
         let client = lock_or_recover(&self.client).clone();
-        let raw = if translate {
-            client.translate(&wav).await?
-        } else {
-            client.transcribe(&wav, &language, None).await?
-        };
+        let raw = run_stt(&client, &wav, &language, translate).await?;
         tracing::info!("stt: response {:?}", raw);
 
         let after_dict = lock_or_recover(&self.dict).apply(&raw);
@@ -198,11 +194,7 @@ impl Pipeline {
         let translate = *lock_or_recover(&self.translate);
         let language = lock_or_recover(&self.language).clone();
         let client = lock_or_recover(&self.client).clone();
-        let raw = if translate {
-            client.translate(&wav).await?
-        } else {
-            client.transcribe(&wav, &language, None).await?
-        };
+        let raw = run_stt(&client, &wav, &language, translate).await?;
         tracing::info!("test recording: stt result {:?}", raw);
         Ok(lock_or_recover(&self.dict).apply(&raw))
     }
@@ -216,6 +208,54 @@ impl Pipeline {
         }
     }
 }
+
+/// STT 呼び出しを音声長に応じたタイムアウト付きで実行する。
+///
+/// HTTP クライアント側の 300 秒タイムアウトだけだと、応答しないサーバーに対して
+/// 数秒の録音でも最大 5 分「処理中」のまま待たされる (録音テストのスピナーが
+/// 終わらない不具合)。短い音声ほど早く諦めてエラーを返す。
+async fn run_stt(
+    client: &WhisperClient,
+    wav: &[u8],
+    language: &str,
+    translate: bool,
+) -> anyhow::Result<String> {
+    run_stt_with_limit(client, wav, language, translate, stt_timeout_for(wav.len())).await
+}
+
+async fn run_stt_with_limit(
+    client: &WhisperClient,
+    wav: &[u8],
+    language: &str,
+    translate: bool,
+    limit: Duration,
+) -> anyhow::Result<String> {
+    let call = async {
+        if translate {
+            client.translate(wav).await
+        } else {
+            client.transcribe(wav, language, None).await
+        }
+    };
+    match tokio::time::timeout(limit, call).await {
+        Ok(res) => Ok(res?),
+        Err(_) => anyhow::bail!(
+            "STT サーバーから {} 秒以内に応答がありませんでした。エンドポイント URL とサーバーの状態を確認してください",
+            limit.as_secs()
+        ),
+    }
+}
+
+/// 送信する WAV の長さから STT のタイムアウトを決める。
+/// 60 秒 + 音声長の 1.5 倍 (アップロード + 低速なセルフホスト Whisper の処理を見込む)、上限 300 秒。
+pub fn stt_timeout_for(wav_len: usize) -> Duration {
+    let audio_secs = wav_len.saturating_sub(WAV_HEADER) as f64 / STT_BYTES_PER_SEC;
+    let secs = (60.0 + audio_secs * 1.5).min(300.0);
+    Duration::from_secs(secs as u64)
+}
+
+/// STT 送信用 WAV (16kHz・モノラル・16bit) の 1 秒あたりのバイト数。
+const STT_BYTES_PER_SEC: f64 = (STT_SAMPLE_RATE as f64) * 2.0;
 
 const WAV_HEADER: usize = 44;
 /// 無音判定の RMS 閾値。i16::MAX (32767) の約 1%。
@@ -245,4 +285,51 @@ fn wav_stats(wav: &[u8]) -> (f64, i32) {
     }
     let count = (sample_bytes.len() / 2) as f64;
     ((sum_sq / count).sqrt(), peak)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wav_of_secs(secs: f64) -> usize {
+        WAV_HEADER + (secs * STT_BYTES_PER_SEC) as usize
+    }
+
+    #[test]
+    fn stt_timeout_is_short_for_short_clips() {
+        assert_eq!(stt_timeout_for(wav_of_secs(5.0)), Duration::from_secs(67));
+        assert_eq!(stt_timeout_for(0), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn stt_timeout_grows_with_audio_and_is_capped() {
+        assert_eq!(stt_timeout_for(wav_of_secs(60.0)), Duration::from_secs(150));
+        assert_eq!(
+            stt_timeout_for(wav_of_secs(12.0 * 60.0)),
+            Duration::from_secs(300)
+        );
+    }
+
+    #[tokio::test]
+    async fn run_stt_times_out_on_unresponsive_server() {
+        // 接続は受け付けるが応答を返さないサーバー
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        });
+        let client = WhisperClient::new(
+            format!("http://{addr}"),
+            "whisper-1".into(),
+            crate::api::auth::AuthKind::None,
+            String::new(),
+        );
+        let wav = vec![0u8; wav_of_secs(1.0)];
+        let err = run_stt_with_limit(&client, &wav, "ja", false, Duration::from_millis(300))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("応答がありませんでした"), "{err}");
+    }
 }
