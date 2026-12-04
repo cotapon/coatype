@@ -16,6 +16,12 @@ pub fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// 失敗すると新旧両方を失う)。旧ファイルを退避 → 差し替え → 退避を削除、の順で
 /// 置き換え、どの時点で失敗しても新旧いずれかのデータが必ずディスクに残るようにする。
 pub fn atomic_write(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    // 起動中にデータディレクトリが削除された場合でも保存できるよう、親を作り直す
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
     let tmp = sibling_with_suffix(path, ".tmp");
     std::fs::write(&tmp, contents)?;
     match std::fs::rename(&tmp, path) {

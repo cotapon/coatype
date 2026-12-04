@@ -1,5 +1,6 @@
 use crate::commands::ActiveShortcut;
 use crate::config::settings::ActionKind;
+use crate::util::lock_or_recover;
 use rdev::{grab, Event, EventType, Key};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -168,33 +169,69 @@ pub fn start(
     handle: AppHandle,
 ) {
     std::thread::spawn(move || {
-        set_active(&active, "ok", None);
-
-        let mut tracker = KeyTracker::new(cfg!(target_os = "macos"));
-
-        if let Err(e) = grab(move |event: Event| {
-            // キャプチャモーダルが開いているときはイベントを処理しない
-            if paused.load(Ordering::Relaxed) {
-                return Some(event);
+        // アクセシビリティ権限が無いとタップ作成に失敗する。権限を許可した後に
+        // アプリを再起動しなくても使えるよう、失敗後は権限付与を待って作成を再試行する。
+        let mut failed_before = false;
+        // 権限があるのに失敗し続ける場合 (権限以外の原因) に備えた再試行間隔の倍率
+        let mut backoff: u32 = 1;
+        loop {
+            if failed_before && !crate::permissions::is_accessibility_trusted() {
+                std::thread::sleep(TAP_RETRY_INTERVAL);
+                continue;
             }
 
-            let events = {
-                let bindings_guard = bindings.lock().unwrap();
-                tracker.on_event(&event.event_type, &bindings_guard)
-            };
-            for ev in events {
-                let _ = tx.send(ev);
+            set_active(&active, "ok", None);
+            if failed_before {
+                tracing::info!("shortcut: retrying event tap after permission change");
+                let _ = handle.emit("shortcut-status", "ok");
             }
-            // CoAType はキーを奪わない: 他のアプリにもそのまま流す
-            Some(event)
-        }) {
-            let msg = format!("イベントタップ作成失敗: {e:?}");
-            tracing::error!("{msg}");
-            set_active(&active, "tap_failed", Some(msg.clone()));
-            let _ = handle.emit("shortcut-error", msg);
+
+            let mut tracker = KeyTracker::new(cfg!(target_os = "macos"));
+            let bindings = bindings.clone();
+            let paused = paused.clone();
+            let tx = tx.clone();
+
+            // grab は成功するとランループに入って戻らない。戻ってきた = タップ作成失敗
+            let result = grab(move |event: Event| {
+                // キャプチャモーダルが開いているときはイベントを処理しない
+                if paused.load(Ordering::Relaxed) {
+                    return Some(event);
+                }
+
+                let events = {
+                    let bindings_guard = lock_or_recover(&bindings);
+                    tracker.on_event(&event.event_type, &bindings_guard)
+                };
+                for ev in events {
+                    let _ = tx.send(ev);
+                }
+                // CoAType はキーを奪わない: 他のアプリにもそのまま流す
+                Some(event)
+            });
+
+            if let Err(e) = result {
+                let msg = format!("イベントタップ作成失敗: {e:?}");
+                set_active(&active, "tap_failed", Some(msg.clone()));
+                if !failed_before {
+                    tracing::error!(
+                        "{msg} (アクセシビリティ権限を確認してください。許可されると自動で再試行します)"
+                    );
+                    let _ = handle.emit("shortcut-error", msg);
+                } else {
+                    let _ = handle.emit("shortcut-status", "tap_failed");
+                }
+                if failed_before && crate::permissions::is_accessibility_trusted() {
+                    backoff = (backoff * 2).min(15);
+                }
+                failed_before = true;
+            }
+            std::thread::sleep(TAP_RETRY_INTERVAL * backoff);
         }
     });
 }
+
+/// イベントタップ作成に失敗したときの再試行間隔。
+const TAP_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn set_active(active: &Arc<Mutex<ActiveShortcut>>, status: &str, error: Option<String>) {
     if let Ok(mut a) = active.lock() {
