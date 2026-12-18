@@ -72,6 +72,13 @@ fn main() {
                 settings.translate_mode,
                 settings.input_device.clone(),
             ));
+            {
+                // STT 再試行を UI (オーバーレイ・設定画面の録音テスト) に知らせる
+                let handle = app.handle().clone();
+                pipeline.set_on_stt_retry(Arc::new(move || {
+                    let _ = handle.emit("stt-retry", ());
+                }));
+            }
 
             let active_shortcut_state = Arc::new(Mutex::new(ActiveShortcut {
                 status: "starting".to_string(),

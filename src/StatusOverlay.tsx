@@ -111,18 +111,25 @@ export function StatusOverlay() {
   // (バックエンドが数秒後に idle を送ってオーバーレイを閉じる)。
   const [error, setError] = useState<string | null>(null);
   const [elapsed, setElapsed] = useState(0);
+  // STT が応答せず自動で再試行している最中か (次の recording-state で解除)
+  const [retrying, setRetrying] = useState(false);
 
   useEffect(() => {
     const p1 = listen<RecordingState>("recording-state", (ev) => {
       setError(null);
+      setRetrying(false);
       setState(ev.payload);
     });
     const p2 = listen<string>("overlay-error", (ev) => {
       setError(ev.payload);
     });
+    const p3 = listen("stt-retry", () => {
+      setRetrying(true);
+    });
     return () => {
       p1.then((fn) => fn());
       p2.then((fn) => fn());
+      p3.then((fn) => fn());
     };
   }, []);
 
@@ -177,7 +184,10 @@ export function StatusOverlay() {
       {state === "processing" && (
         <>
           <Spinner size="sm" color="current" />
-          <span>処理中…{elapsed >= 3 ? ` ${elapsed}秒` : ""}</span>
+          <span>
+            {retrying ? "再試行中…" : "処理中…"}
+            {elapsed >= 3 ? ` ${elapsed}秒` : ""}
+          </span>
         </>
       )}
     </div>

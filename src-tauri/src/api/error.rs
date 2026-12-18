@@ -30,6 +30,17 @@ impl UserFacingError {
         }
     }
 
+    /// 再試行しても STT サーバーが応答しなかった。
+    pub fn stt_timeout_after_retry(secs: u64) -> Self {
+        Self::new(
+            "STT が応答しません",
+            format!(
+                "STT サーバーから応答がありませんでした (再試行しましたが {secs} 秒待っても応答なし)。\
+                 サーバーが混雑・停止している可能性があります。エンドポイント URL とサーバーの状態を確認してください"
+            ),
+        )
+    }
+
     /// STT 呼び出しのタイムアウト (サーバーが応答しない)。
     pub fn stt_timeout(secs: u64) -> Self {
         Self::new(

@@ -763,12 +763,23 @@ function StatusCard({
   // 文字起こし待ちの経過秒数。応答しない STT サーバーで「終わらないスピナー」に
   // 見えないよう、待ち時間を表示してキャンセルできるようにする。
   const [elapsed, setElapsed] = useState(0);
+  // STT が応答せず自動で再試行している最中か
+  const [retrying, setRetrying] = useState(false);
   // キャンセル後に遅れて返ってきた結果を捨てるための世代番号
   const testGen = useRef(0);
 
   useEffect(() => {
     if (testState !== "transcribing") return;
+    const p = listen("stt-retry", () => setRetrying(true));
+    return () => {
+      p.then((fn) => fn());
+    };
+  }, [testState]);
+
+  useEffect(() => {
+    if (testState !== "transcribing") return;
     setElapsed(0);
+    setRetrying(false);
     const started = Date.now();
     const t = window.setInterval(() => setElapsed(Math.floor((Date.now() - started) / 1000)), 1000);
     return () => window.clearInterval(t);
@@ -824,9 +835,10 @@ function StatusCard({
     subtitle = "もう一度「停止」を押すと文字起こしします";
   } else if (transcribing) {
     dotClass = "bg-warning";
-    title = `文字起こし中… ${elapsed}秒`;
-    subtitle =
-      elapsed >= 15
+    title = `${retrying ? "再試行中…" : "文字起こし中…"} ${elapsed}秒`;
+    subtitle = retrying
+      ? "STT サーバーから応答が無かったため、もう一度送信しています"
+      : elapsed >= 10
         ? "STT サーバーの応答に時間がかかっています。キャンセルしてエンドポイント設定を確認できます"
         : "STT で音声を処理しています";
   } else if (listenerState?.status === "tap_failed") {

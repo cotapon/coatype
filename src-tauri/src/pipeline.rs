@@ -1,4 +1,4 @@
-use crate::api::error::UserFacingError;
+use crate::api::error::{ApiError, UserFacingError};
 use crate::api::whisper::WhisperClient;
 use crate::audio::recorder::{LevelCb, Recorder, STT_SAMPLE_RATE};
 use crate::config::settings::ProviderConfig;
@@ -33,7 +33,12 @@ pub struct Pipeline {
     started_at: Mutex<Option<Instant>>,
     pub current_task: Mutex<Option<CurrentTask>>,
     task_gen: AtomicU64,
+    /// STT を再試行するときに呼ぶ通知 (UI に「再試行中」を出す)。
+    on_stt_retry: Mutex<Option<RetryCb>>,
 }
+
+/// STT 再試行の通知コールバック。
+pub type RetryCb = Arc<dyn Fn() + Send + Sync>;
 
 impl Pipeline {
     pub fn new(
@@ -55,6 +60,19 @@ impl Pipeline {
             started_at: Mutex::new(None),
             current_task: Mutex::new(None),
             task_gen: AtomicU64::new(0),
+            on_stt_retry: Mutex::new(None),
+        }
+    }
+
+    /// STT を再試行するときの通知先を設定する。
+    pub fn set_on_stt_retry(&self, cb: RetryCb) {
+        *lock_or_recover(&self.on_stt_retry) = Some(cb);
+    }
+
+    fn notify_stt_retry(&self) {
+        let cb = lock_or_recover(&self.on_stt_retry).clone();
+        if let Some(cb) = cb {
+            cb();
         }
     }
 
@@ -159,7 +177,10 @@ impl Pipeline {
 
         tracing::info!("stt: request (translate={translate}, language={language})");
         let client = lock_or_recover(&self.client).clone();
-        let raw = run_stt(&client, &wav, &language, translate).await?;
+        let raw = run_stt(&client, &wav, &language, translate, || {
+            self.notify_stt_retry()
+        })
+        .await?;
         tracing::info!("stt: response {:?}", raw);
 
         let after_dict = lock_or_recover(&self.dict).apply(&raw);
@@ -205,7 +226,11 @@ impl Pipeline {
         let translate = *lock_or_recover(&self.translate);
         let language = lock_or_recover(&self.language).clone();
         let client = lock_or_recover(&self.client).clone();
-        let raw = run_stt(&client, &wav, &language, translate).await?;
+        let raw = run_stt(&client, &wav, &language, translate, || {
+            self.notify_stt_retry()
+        })
+        .await
+        .inspect_err(|e| tracing::error!("test recording: stt error: {e:#}"))?;
         tracing::info!("test recording: stt result {:?}", raw);
         Ok(lock_or_recover(&self.dict).apply(&raw))
     }
@@ -220,27 +245,114 @@ impl Pipeline {
     }
 }
 
-/// STT 呼び出しを音声長に応じたタイムアウト付きで実行する。
+/// STT を呼び出す。応答が無い・一時的なエラーのときは 1 回だけ自動で再試行する。
 ///
-/// HTTP クライアント側の 300 秒タイムアウトだけだと、応答しないサーバーに対して
-/// 数秒の録音でも最大 5 分「処理中」のまま待たされる (録音テストのスピナーが
-/// 終わらない不具合)。短い音声ほど早く諦めてエラーを返す。
+/// 1 回目は短めの待ち時間で打ち切る (正常なら数秒で返るため)。STT サーバーは
+/// まれに応答しない・一時的なエラーを返すことがあるが、送り直すと成功する
+/// ことが多い。再試行の前に `on_retry` を呼んで UI に「再試行中」を出す。
+/// 認証エラーや URL 誤りなど、送り直しても結果が変わらないエラーは再試行しない。
 async fn run_stt(
     client: &WhisperClient,
     wav: &[u8],
     language: &str,
     translate: bool,
+    on_retry: impl Fn(),
 ) -> anyhow::Result<String> {
-    run_stt_with_limit(client, wav, language, translate, stt_timeout_for(wav.len())).await
+    run_stt_with_retry(
+        client,
+        wav,
+        language,
+        translate,
+        [
+            stt_first_timeout_for(wav.len()),
+            stt_retry_timeout_for(wav.len()),
+        ],
+        RETRY_DELAY,
+        on_retry,
+    )
+    .await
 }
 
-async fn run_stt_with_limit(
+/// 再試行までの待ち時間。
+const RETRY_DELAY: Duration = Duration::from_millis(500);
+
+async fn run_stt_with_retry(
+    client: &WhisperClient,
+    wav: &[u8],
+    language: &str,
+    translate: bool,
+    limits: [Duration; 2],
+    retry_delay: Duration,
+    on_retry: impl Fn(),
+) -> anyhow::Result<String> {
+    let first = stt_attempt(client, wav, language, translate, limits[0]).await;
+    let failure = match first {
+        Ok(text) => return Ok(text),
+        Err(f) if f.is_retryable() => f,
+        Err(f) => return Err(f.into_error(false)),
+    };
+    tracing::warn!("stt: attempt 1 failed ({failure}), retrying");
+    on_retry();
+    tokio::time::sleep(retry_delay).await;
+    match stt_attempt(client, wav, language, translate, limits[1]).await {
+        Ok(text) => {
+            tracing::info!("stt: retry succeeded");
+            Ok(text)
+        }
+        Err(f) => Err(f.into_error(true)),
+    }
+}
+
+/// 1 回分の STT 呼び出しの失敗。
+#[derive(Debug)]
+enum SttFailure {
+    /// 待ち時間内に応答が無かった
+    Timeout(Duration),
+    Api(ApiError),
+}
+
+impl std::fmt::Display for SttFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SttFailure::Timeout(d) => write!(f, "no response within {}s", d.as_secs()),
+            SttFailure::Api(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl SttFailure {
+    /// 送り直せば成功する見込みがあるか。
+    fn is_retryable(&self) -> bool {
+        match self {
+            SttFailure::Timeout(_) => true,
+            // 応答の形式が違う (互換エンドポイントでない) 場合は送り直しても同じ
+            SttFailure::Api(ApiError::Network(e)) => !e.is_decode(),
+            SttFailure::Api(ApiError::Io(_)) => true,
+            // 5xx はサーバー側の一時的な不調。本文の無い 400 も一部のサーバーが一時的に返すことがある
+            SttFailure::Api(ApiError::Status { status, body }) => {
+                *status >= 500 || (*status == 400 && body.trim().is_empty())
+            }
+        }
+    }
+
+    fn into_error(self, retried: bool) -> anyhow::Error {
+        match self {
+            SttFailure::Timeout(d) if retried => {
+                UserFacingError::stt_timeout_after_retry(d.as_secs()).into()
+            }
+            SttFailure::Timeout(d) => UserFacingError::stt_timeout(d.as_secs()).into(),
+            SttFailure::Api(e) => UserFacingError::from(&e).into(),
+        }
+    }
+}
+
+async fn stt_attempt(
     client: &WhisperClient,
     wav: &[u8],
     language: &str,
     translate: bool,
     limit: Duration,
-) -> anyhow::Result<String> {
+) -> Result<String, SttFailure> {
     let call = async {
         if translate {
             client.translate(wav).await
@@ -250,16 +362,26 @@ async fn run_stt_with_limit(
     };
     match tokio::time::timeout(limit, call).await {
         Ok(Ok(text)) => Ok(text),
-        Ok(Err(e)) => Err(UserFacingError::from(&e).into()),
-        Err(_) => Err(UserFacingError::stt_timeout(limit.as_secs()).into()),
+        Ok(Err(e)) => Err(SttFailure::Api(e)),
+        Err(_) => Err(SttFailure::Timeout(limit)),
     }
 }
 
-/// 送信する WAV の長さから STT のタイムアウトを決める。
-/// 60 秒 + 音声長の 1.5 倍 (アップロード + 低速なセルフホスト Whisper の処理を見込む)、上限 300 秒。
-pub fn stt_timeout_for(wav_len: usize) -> Duration {
-    let audio_secs = wav_len.saturating_sub(WAV_HEADER) as f64 / STT_BYTES_PER_SEC;
-    let secs = (60.0 + audio_secs * 1.5).min(300.0);
+fn audio_secs_of(wav_len: usize) -> f64 {
+    wav_len.saturating_sub(WAV_HEADER) as f64 / STT_BYTES_PER_SEC
+}
+
+/// 1 回目の待ち時間: 10 秒 + 音声長 (上限 300 秒)。
+/// 正常な STT は音声長よりずっと短い時間で返るため、これを超えたら不調とみなして再試行する。
+pub fn stt_first_timeout_for(wav_len: usize) -> Duration {
+    let secs = (10.0 + audio_secs_of(wav_len)).min(300.0);
+    Duration::from_secs(secs as u64)
+}
+
+/// 再試行の待ち時間: 20 秒 + 音声長の 2 倍 (上限 300 秒)。
+/// 長い音声や低速なセルフホスト Whisper でも処理しきれるよう 1 回目より長く待つ。
+pub fn stt_retry_timeout_for(wav_len: usize) -> Duration {
+    let secs = (20.0 + audio_secs_of(wav_len) * 2.0).min(300.0);
     Duration::from_secs(secs as u64)
 }
 
@@ -305,40 +427,167 @@ mod tests {
     }
 
     #[test]
-    fn stt_timeout_is_short_for_short_clips() {
-        assert_eq!(stt_timeout_for(wav_of_secs(5.0)), Duration::from_secs(67));
-        assert_eq!(stt_timeout_for(0), Duration::from_secs(60));
+    fn stt_timeouts_are_short_for_short_clips() {
+        // 3 秒の録音: 1 回目 13 秒 + 再試行 26 秒 = 最大でも約 40 秒でエラーになる
+        assert_eq!(
+            stt_first_timeout_for(wav_of_secs(3.0)),
+            Duration::from_secs(13)
+        );
+        assert_eq!(
+            stt_retry_timeout_for(wav_of_secs(3.0)),
+            Duration::from_secs(26)
+        );
+        assert_eq!(stt_first_timeout_for(0), Duration::from_secs(10));
+        assert_eq!(stt_retry_timeout_for(0), Duration::from_secs(20));
     }
 
     #[test]
-    fn stt_timeout_grows_with_audio_and_is_capped() {
-        assert_eq!(stt_timeout_for(wav_of_secs(60.0)), Duration::from_secs(150));
+    fn stt_timeouts_grow_with_audio_and_are_capped() {
         assert_eq!(
-            stt_timeout_for(wav_of_secs(12.0 * 60.0)),
+            stt_first_timeout_for(wav_of_secs(60.0)),
+            Duration::from_secs(70)
+        );
+        assert_eq!(
+            stt_retry_timeout_for(wav_of_secs(60.0)),
+            Duration::from_secs(140)
+        );
+        assert_eq!(
+            stt_retry_timeout_for(wav_of_secs(12.0 * 60.0)),
             Duration::from_secs(300)
         );
     }
 
-    #[tokio::test]
-    async fn run_stt_times_out_on_unresponsive_server() {
-        // 接続は受け付けるが応答を返さないサーバー
+    /// 接続ごとに決めた応答を返すテスト用 HTTP サーバー。
+    enum Reply {
+        /// 接続を受け付けるが応答しない
+        Hang,
+        Status(u16, &'static str),
+        Text(&'static str),
+    }
+
+    async fn scripted_server(replies: Vec<Reply>) -> (String, Arc<AtomicU64>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicU64::new(0));
+        let count_srv = count.clone();
         tokio::spawn(async move {
-            let (_sock, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_secs(3600)).await;
+            for reply in replies {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                count_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    // リクエスト (ヘッダー + Content-Length 分の本文) を読み切ってから応答する
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let len = text[..end]
+                                .lines()
+                                .find_map(|l| {
+                                    let l = l.to_ascii_lowercase();
+                                    l.strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= end + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                    let (status, body) = match reply {
+                        Reply::Hang => {
+                            tokio::time::sleep(Duration::from_secs(3600)).await;
+                            return;
+                        }
+                        Reply::Status(s, b) => (s, b.to_string()),
+                        Reply::Text(t) => (200, format!("{{\"text\":\"{t}\"}}")),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
         });
+        (format!("http://{addr}"), count)
+    }
+
+    async fn run_scripted(replies: Vec<Reply>) -> (anyhow::Result<String>, u64, u64) {
+        let (url, connections) = scripted_server(replies).await;
         let client = WhisperClient::new(
-            format!("http://{addr}"),
+            url,
             "whisper-1".into(),
             crate::api::auth::AuthKind::None,
             String::new(),
         );
         let wav = vec![0u8; wav_of_secs(1.0)];
-        let err = run_stt_with_limit(&client, &wav, "ja", false, Duration::from_millis(300))
-            .await
-            .unwrap_err()
-            .to_string();
+        let retries = AtomicU64::new(0);
+        let res = run_stt_with_retry(
+            &client,
+            &wav,
+            "ja",
+            false,
+            [Duration::from_millis(300), Duration::from_millis(1500)],
+            Duration::from_millis(10),
+            || {
+                retries.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        (
+            res,
+            retries.load(Ordering::SeqCst),
+            connections.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn stt_retries_once_after_no_response() {
+        let (res, retries, conns) = run_scripted(vec![Reply::Hang, Reply::Text("ok")]).await;
+        assert_eq!(res.unwrap(), "ok");
+        assert_eq!((retries, conns), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn stt_retries_server_errors_and_bare_400() {
+        let (res, retries, _) = run_scripted(vec![Reply::Status(503, ""), Reply::Text("a")]).await;
+        assert_eq!(res.unwrap(), "a");
+        assert_eq!(retries, 1);
+
+        let (res, retries, _) = run_scripted(vec![Reply::Status(400, ""), Reply::Text("b")]).await;
+        assert_eq!(res.unwrap(), "b");
+        assert_eq!(retries, 1);
+    }
+
+    #[tokio::test]
+    async fn stt_does_not_retry_config_errors() {
+        let (res, retries, conns) =
+            run_scripted(vec![Reply::Status(401, "bad key"), Reply::Text("x")]).await;
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("認証"), "{err}");
+        assert_eq!((retries, conns), (0, 1));
+
+        // 本文のある 400 (モデル名誤り等) も送り直さない
+        let (res, retries, _) =
+            run_scripted(vec![Reply::Status(400, "unknown model"), Reply::Text("x")]).await;
+        assert!(res.is_err());
+        assert_eq!(retries, 0);
+    }
+
+    #[tokio::test]
+    async fn stt_gives_up_after_one_retry() {
+        let (res, retries, conns) =
+            run_scripted(vec![Reply::Hang, Reply::Hang, Reply::Text("never")]).await;
+        let err = res.unwrap_err().to_string();
         assert!(err.contains("応答がありませんでした"), "{err}");
+        assert!(err.contains("再試行"), "{err}");
+        assert_eq!((retries, conns), (1, 2));
     }
 }
