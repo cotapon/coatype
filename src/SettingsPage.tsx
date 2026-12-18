@@ -937,6 +937,15 @@ function KeybindingsSection({
 
   const byAction = (action: ActionKind) => bindings.filter((b) => b.action === action);
 
+  // ハンズフリーに録音開始と同じキーを割り当てると、そのキーは押すたびにハンズフリーの
+  // 開始/停止になり、長押し録音が使えなくなる (バックエンドはハンズフリーを優先する)。
+  const recordCombos = new Set(
+    bindings.filter((b) => b.action === "start_record" && b.enabled).map((b) => b.combo),
+  );
+  const isSameAsRecordKey = (b: KeyBinding) =>
+    b.action === "hands_free" && recordCombos.has(b.combo);
+  const hasSameKeyConflict = bindings.some(isSameAsRecordKey);
+
   const addBinding = (action: ActionKind, combo: string) => {
     onChange([...bindings, { id: crypto.randomUUID(), action, combo, enabled: true }]);
   };
@@ -1005,6 +1014,11 @@ function KeybindingsSection({
                       <IconWarning className="size-4" />
                     </span>
                   )}
+                  {isSameAsRecordKey(binding) && (
+                    <span className="text-warning" title="録音開始と同じキーです">
+                      <IconWarning className="size-4" />
+                    </span>
+                  )}
                   <div className="ml-1 flex items-center gap-1.5">
                     <Button
                       isIconOnly
@@ -1042,6 +1056,18 @@ function KeybindingsSection({
           キーバインドを追加
         </button>
       </Panel>
+      {hasSameKeyConflict ? (
+        <p className="mt-2 flex gap-1.5 text-xs text-warning">
+          <IconWarning className="mt-px size-3.5 shrink-0" />
+          ハンズフリー開始に録音開始と同じキーが割り当てられています。このキーは押すたびにハンズフリーの開始/停止になり、長押しでの録音は使えません。長押し録音も使いたい場合は、ハンズフリー開始を削除して「録音キー2回押しでハンズフリー」を使うか、別のキー
+          (例: 録音キー+Space) を割り当ててください。
+        </p>
+      ) : (
+        <p className="mt-2 text-xs text-muted">
+          ハンズフリーは、録音キーを素早く2回押す (オプションで設定)
+          か、録音キーを押しながらハンズフリー開始キーを押しても始められます。
+        </p>
+      )}
 
       {capture && (
         <CaptureModal

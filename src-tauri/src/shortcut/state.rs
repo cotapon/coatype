@@ -184,6 +184,8 @@ impl TapMachine {
             ) => {
                 vec![]
             }
+            // 録音キーを押しながらハンズフリーキー (例: 録音キー+Space) → ハンズフリーに固定。
+            // 録音は止めずに継続し、以後キーを離しても止まらない。
             (
                 State::PttRecording { .. },
                 Input::Press {
@@ -191,8 +193,8 @@ impl TapMachine {
                     ..
                 },
             ) => {
-                self.state = State::Idle;
-                vec![Effect::StopAndProcess]
+                self.state = State::HandsFree;
+                vec![Effect::EmitHandsFree]
             }
             (State::PttRecording { .. }, Input::Cancel) => {
                 self.state = State::Idle;
@@ -230,8 +232,8 @@ impl TapMachine {
                     ..
                 },
             ) => {
-                self.state = State::Idle;
-                vec![Effect::StopAndProcess]
+                self.state = State::HandsFree;
+                vec![Effect::EmitHandsFree]
             }
             (State::TapGrace { .. }, Input::Release { .. }) => vec![],
             (State::TapGrace { .. }, Input::GraceTimeout) => {
@@ -438,12 +440,23 @@ mod tests {
     }
 
     #[test]
-    fn hands_free_key_stops_ptt_recording_and_tap_grace() {
+    fn hands_free_key_during_ptt_locks_hands_free_without_stopping() {
+        // 録音キーを押しながらハンズフリーキー → 録音を継続したままハンズフリーに固定
         let mut m = TapMachine::new();
         let t0 = Instant::now();
         m.handle(press("a"), t0, cfg());
         assert_eq!(
             m.handle(press_hf("h"), t0, cfg()),
+            vec![Effect::EmitHandsFree]
+        );
+        // キーを離しても止まらない
+        assert_eq!(
+            m.handle(release("a"), t0 + Duration::from_secs(1), cfg()),
+            vec![]
+        );
+        // もう一度ハンズフリーキーで停止
+        assert_eq!(
+            m.handle(press_hf("h"), t0 + Duration::from_secs(5), cfg()),
             vec![Effect::StopAndProcess]
         );
 
@@ -452,7 +465,11 @@ mod tests {
         m2.handle(release("a"), t0 + Duration::from_millis(100), cfg());
         assert_eq!(
             m2.handle(press_hf("h"), t0 + Duration::from_millis(150), cfg()),
-            vec![Effect::StopAndProcess]
+            vec![Effect::EmitHandsFree]
+        );
+        assert_eq!(
+            m2.handle(Input::GraceTimeout, t0 + Duration::from_secs(1), cfg()),
+            vec![]
         );
     }
 

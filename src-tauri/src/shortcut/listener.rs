@@ -106,11 +106,21 @@ impl KeyTracker {
                 }
                 self.held_keys.insert(k);
 
+                // 同じ押下で録音開始とハンズフリーの両方に一致した場合 (同じキーを両方に
+                // 割り当てた場合) はハンズフリーを優先する。両方送ると「開始→即停止」に
+                // なり録音が 0 秒で終わってしまう。
+                let hands_free_matched = bindings.iter().any(|b| {
+                    b.enabled
+                        && b.action == ActionKind::HandsFree
+                        && b.shortcut.matches_press(k, &self.held_keys)
+                });
+
                 for binding in bindings.iter().filter(|b| b.enabled) {
                     if !binding.shortcut.matches_press(k, &self.held_keys) {
                         continue;
                     }
                     match binding.action {
+                        ActionKind::StartRecord if hands_free_matched => {}
                         ActionKind::StartRecord => {
                             let held = self.binding_held.entry(binding.id.clone()).or_insert(false);
                             if !already_held && !*held {
@@ -511,5 +521,45 @@ mod tests {
         t.on_event(&EventType::KeyPress(Key::ControlRight), &b);
         let ev = t.on_event(&EventType::KeyPress(Key::ControlRight), &b);
         assert!(ev.is_empty(), "{ev:?}");
+    }
+
+    #[test]
+    fn tracker_same_key_for_ptt_and_hands_free_prefers_hands_free() {
+        let b = vec![
+            binding("ptt", ActionKind::StartRecord, "rightoption"),
+            binding("hf", ActionKind::HandsFree, "rightoption"),
+        ];
+        let mut t = KeyTracker::new(true);
+        let ev = t.on_event(&EventType::KeyPress(Key::AltGr), &b);
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert!(matches!(
+            &ev[0],
+            ShortcutEvent::StartRecording { binding_id, mode: RecordMode::HandsFree } if binding_id == "hf"
+        ));
+        // PTT として押下中扱いにしていないので、離しても停止イベントは出ない
+        assert!(t
+            .on_event(&EventType::KeyRelease(Key::AltGr), &b)
+            .is_empty());
+    }
+
+    #[test]
+    fn tracker_ptt_then_hands_free_combo_emits_both_in_order() {
+        // 録音キー (右 Option) を押しながら Space → PTT 開始 → ハンズフリー
+        let b = vec![
+            binding("ptt", ActionKind::StartRecord, "rightoption"),
+            binding("hf", ActionKind::HandsFree, "rightoption+space"),
+        ];
+        let mut t = KeyTracker::new(true);
+        let ev = t.on_event(&EventType::KeyPress(Key::AltGr), &b);
+        assert!(is_start(&ev[0], "ptt"));
+        let ev = t.on_event(&EventType::KeyPress(Key::Space), &b);
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert!(matches!(
+            &ev[0],
+            ShortcutEvent::StartRecording {
+                mode: RecordMode::HandsFree,
+                ..
+            }
+        ));
     }
 }
