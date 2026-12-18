@@ -146,6 +146,7 @@ fn main() {
             // tokio 非同期チャンネルを使うことで recv().await が tokio スケジューラに
             // 制御を返し、spawn したタスクが同じスレッドで実行できるようになる。
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ShortcutEvent>();
+            app.manage(coatype_lib::commands::ShortcutSender(tx.clone()));
             listener::start(
                 bindings_arc,
                 paused_arc,
@@ -260,6 +261,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            coatype_lib::commands::cancel_recording,
             coatype_lib::commands::get_settings,
             coatype_lib::commands::save_settings,
             coatype_lib::commands::get_dictionary,

@@ -48,6 +48,9 @@ export const activeShortcut = () => invokeWithRetry<ActiveShortcut>("active_shor
 export const setListenerPaused = (paused: boolean) =>
   invoke<void>("set_listener_paused", { paused });
 
+/** 録音中 (ハンズフリー含む) の録音を破棄して終了する。オーバーレイの ✕ ボタン用。 */
+export const cancelRecording = () => invoke<void>("cancel_recording");
+
 export const startTestRecording = () => invoke<void>("start_test_recording");
 export const stopTestRecording = () => invoke<string>("stop_test_recording");
 

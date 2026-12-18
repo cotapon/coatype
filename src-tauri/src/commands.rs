@@ -4,7 +4,7 @@ use crate::dictionary::replace::Dictionary;
 use crate::history::store::HistoryItem;
 use crate::pipeline::Pipeline;
 use crate::secrets::keychain;
-use crate::shortcut::listener::{parse_shortcut, RegisteredBinding};
+use crate::shortcut::listener::{parse_shortcut, RegisteredBinding, ShortcutEvent};
 use crate::util::lock_or_recover;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -23,6 +23,8 @@ pub struct ListenerBindings(pub Arc<Mutex<Vec<RegisteredBinding>>>);
 pub struct ListenerPaused(pub Arc<AtomicBool>);
 pub struct ShowOverlay(pub Arc<AtomicBool>);
 pub struct DoubleTapHandsFree(pub Arc<AtomicBool>);
+/// ショートカット状態機械への入力口。UI からの取り消し等をキー入力と同じ経路で流す。
+pub struct ShortcutSender(pub tokio::sync::mpsc::UnboundedSender<ShortcutEvent>);
 
 pub struct SettingsPath(pub PathBuf);
 pub struct DictPath(pub PathBuf);
@@ -305,4 +307,14 @@ mod tests {
         assert_eq!(registered.len(), 1);
         assert_eq!(registered[0].id, "b1");
     }
+}
+
+/// 録音中 (ハンズフリー含む) の録音を破棄する。オーバーレイの ✕ ボタンから呼ばれる。
+/// キャンセルキーと同じ経路で状態機械に流し、状態の不整合を防ぐ。
+#[tauri::command]
+pub async fn cancel_recording(sender: State<'_, ShortcutSender>) -> Result<(), String> {
+    sender
+        .0
+        .send(ShortcutEvent::Cancel)
+        .map_err(|e| e.to_string())
 }

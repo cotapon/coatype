@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { cancelRecording } from "./invoke";
 import { Spinner } from "@heroui/react";
 import "./overlay.css";
 
@@ -17,7 +18,7 @@ const LEVEL_CEIL = 0.025;
 const BAR_COUNT = 24;
 
 /** 録音中の音量 (audio-level) に応じて高さが変わる縦棒バー型オーディオビジュアライザー。 */
-function Waveform({ active }: { active: boolean }) {
+function Waveform({ active, width = WAVE_WIDTH }: { active: boolean; width?: number }) {
   const pathRef = useRef<SVGPathElement>(null);
   const levelRef = useRef(0);
   const smoothRef = useRef(0);
@@ -61,7 +62,7 @@ function Waveform({ active }: { active: boolean }) {
       smoothRef.current += (target - smoothRef.current) * 0.2;
       phaseRef.current += 0.25;
 
-      const barW = WAVE_WIDTH / BAR_COUNT;
+      const barW = width / BAR_COUNT;
       let d = "";
       for (let i = 0; i < BAR_COUNT; i++) {
         // 各バーに位相差を持たせて隣同士で高さが波打つようにする。
@@ -83,13 +84,13 @@ function Waveform({ active }: { active: boolean }) {
     };
     render();
     return () => cancelAnimationFrame(raf);
-  }, [active]);
+  }, [active, width]);
 
   return (
     <svg
-      width={WAVE_WIDTH}
+      width={width}
       height={WAVE_HEIGHT}
-      viewBox={`0 0 ${WAVE_WIDTH} ${WAVE_HEIGHT}`}
+      viewBox={`0 0 ${width} ${WAVE_HEIGHT}`}
       className="shrink-0"
       aria-hidden
     >
@@ -148,17 +149,29 @@ export function StatusOverlay() {
   if (state === "idle") return null;
 
   return (
-    <div className="flex select-none items-center gap-2 rounded-[20px] bg-[rgba(20,20,20,0.82)] px-4 py-2 text-[13px] font-medium tracking-wide text-white backdrop-blur-md">
-      {(state === "started" || state === "hands_free") && (
+    <div className="flex select-none items-center gap-2 rounded-[20px] bg-[rgba(20,20,20,0.82)] px-3 py-2 text-[13px] font-medium tracking-wide text-white backdrop-blur-md">
+      {state === "started" && (
         <>
-          {/* ハンズフリー確定中はオレンジに変えて、キーを離しても録音継続中だと分かるようにする。
-              オーバーレイは 220×60 固定・overflow:hidden (overlay.css) のため文言は追加しない。 */}
-          <span
-            className={`rec-dot h-2 w-2 shrink-0 rounded-full ${
-              state === "hands_free" ? "bg-[#ff9500]" : "bg-[#ff3b30]"
-            }`}
-          />
+          <span className="rec-dot h-2 w-2 shrink-0 rounded-full bg-[#ff3b30]" />
           <Waveform active />
+        </>
+      )}
+      {state === "hands_free" && (
+        <>
+          {/* ハンズフリー中はキーを離しても録音が続くため、状態を文字でも示し、
+              マウスでも取り消せるようにする (オーバーレイは 220×60 固定)。 */}
+          <span className="rec-dot h-2 w-2 shrink-0 rounded-full bg-[#ff9500]" />
+          <span className="shrink-0 text-[11px] font-semibold text-[#ffb340]">ハンズフリー</span>
+          <Waveform active width={64} />
+          <button
+            type="button"
+            aria-label="録音を取り消す"
+            title="取り消す (録音を破棄)"
+            onClick={() => cancelRecording().catch(console.error)}
+            className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-white/15 text-[11px] leading-none text-white hover:bg-white/30"
+          >
+            ✕
+          </button>
         </>
       )}
       {state === "processing" && (

@@ -30,7 +30,9 @@
         "decorations": false,
         "alwaysOnTop": true,
         "skipTaskbar": true,
-        "transparent": true
+        "transparent": true,
+        "acceptFirstMouse": true,
+        "focus": false
       },
       {
         "label": "update-dialog",
