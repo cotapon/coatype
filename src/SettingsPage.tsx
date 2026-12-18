@@ -911,12 +911,13 @@ function SummaryItem({
 
 // --------------- KeybindingsSection ---------------
 
-const ACTION_ORDER: ActionKind[] = ["start_record", "hands_free", "cancel"];
+const ACTION_ORDER: ActionKind[] = ["start_record", "hands_free", "cancel", "paste_last"];
 
 const ACTION_ICONS: Record<ActionKind, React.ComponentType<{ className?: string }>> = {
   start_record: IconMic,
   hands_free: IconHand,
   cancel: IconX,
+  paste_last: IconCopy,
   unknown: IconWarning,
 };
 
@@ -924,6 +925,7 @@ const ACTION_ROW_LABELS: Record<ActionKind, string> = {
   start_record: "録音開始",
   hands_free: "ハンズフリー開始",
   cancel: "キャンセル",
+  paste_last: "直前の結果を貼り付け",
   unknown: "不明なアクション",
 };
 
@@ -1072,6 +1074,12 @@ function KeybindingsSection({
         <p className="mt-2 text-xs text-muted">
           ハンズフリーは、録音キーを素早く2回押す (オプションで設定)
           か、録音キーを押しながらハンズフリー開始キーを押しても始められます。
+        </p>
+      )}
+      {bindings.some((b) => b.action === "paste_last" && b.enabled) && (
+        <p className="mt-1 text-xs text-muted">
+          「直前の結果を貼り付け」は最後の文字起こし結果を入力します。このキーは CoAType
+          が優先するため、アプリ側の同じショートカット (例: 書式なしで貼り付け) は使えなくなります。
         </p>
       )}
 

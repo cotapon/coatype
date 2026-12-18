@@ -32,6 +32,25 @@ struct PendingRestore {
 static PENDING: Mutex<Option<PendingRestore>> = Mutex::new(None);
 static GEN: AtomicU64 = AtomicU64::new(0);
 static DIRECT_INSERT: AtomicBool = AtomicBool::new(true);
+/// 貼り付けキーを送っている間 (+ 余裕) の期限。UNIX エポックからのミリ秒。0 = 送っていない。
+static INJECTING_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+/// 送ったキーがショートカット監視に届き終わるまでの余裕。
+const INJECTING_GRACE: Duration = Duration::from_millis(200);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// CoAType 自身が貼り付けキーを送っている最中か。ショートカット監視は、この間の
+/// キー押下を自分の合成イベントとみなして無視する (⌘⇧ を押したままの ⌘V が
+/// ⌘⇧V に一致して「直前の結果を貼り付け」が連鎖発火するのを防ぐ)。
+pub fn is_injecting() -> bool {
+    now_ms() < INJECTING_UNTIL_MS.load(Ordering::Relaxed)
+}
 
 /// 設定「クリップボードを使わずに入力する」を反映する。
 pub fn set_direct_insert(enabled: bool) {
@@ -63,10 +82,16 @@ pub fn insert(text: &str) -> anyhow::Result<()> {
             std::thread::sleep(Duration::from_millis(30));
         }
 
+        // 送信中は u64::MAX にしておき、送り終えてから余裕を持たせた期限に更新する
+        INJECTING_UNTIL_MS.store(u64::MAX, Ordering::Relaxed);
         #[cfg(target_os = "macos")]
         let sent = macos::send_paste();
         #[cfg(target_os = "windows")]
         let sent = windows::send_paste();
+        INJECTING_UNTIL_MS.store(
+            now_ms() + INJECTING_GRACE.as_millis() as u64,
+            Ordering::Relaxed,
+        );
 
         schedule_restore(original, text.to_string());
         sent

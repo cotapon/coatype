@@ -175,20 +175,29 @@ fn main() {
                     };
 
                     // ダブルタップ猶予切れ / 録音上限時間 のタイマーを待ちつつキー入力を受ける
-                    let input = match machine.next_timer(cfg) {
+                    let incoming = match machine.next_timer(cfg) {
                         Some((deadline, timer_input)) => tokio::select! {
                             ev = rx.recv() => match ev {
-                                Some(e) => to_tap_input(e),
+                                Some(e) => Ok(e),
                                 None => break,
                             },
                             _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                                timer_input
+                                Err(timer_input)
                             }
                         },
                         None => match rx.recv().await {
-                            Some(e) => to_tap_input(e),
+                            Some(e) => Ok(e),
                             None => break,
                         },
+                    };
+                    let input = match incoming {
+                        Err(timer_input) => timer_input,
+                        // 録音の状態機械とは独立に処理する (録音中に押しても録音は続く)
+                        Ok(ShortcutEvent::PasteLast) => {
+                            paste_last(&pipeline_clone, &handle);
+                            continue;
+                        }
+                        Ok(e) => to_tap_input(e),
                     };
 
                     for effect in machine.handle(input, std::time::Instant::now(), cfg) {
@@ -449,7 +458,57 @@ fn to_tap_input(ev: ShortcutEvent) -> TapInput {
         ShortcutEvent::StartRecording { binding_id, mode } => TapInput::Press { binding_id, mode },
         ShortcutEvent::StopRecording { binding_id } => TapInput::Release { binding_id },
         ShortcutEvent::Cancel => TapInput::Cancel,
+        // main ループで先に処理するためここには来ない
+        ShortcutEvent::PasteLast => TapInput::Cancel,
     }
+}
+
+/// 「直前の結果を貼り付け」: 履歴の最新の文字起こし結果を、今フォーカスしている場所に入力する。
+fn paste_last(pipeline: &Arc<Pipeline>, handle: &tauri::AppHandle) {
+    let text = match pipeline.history.list(1) {
+        Ok(items) => items.into_iter().next().map(|i| i.text),
+        Err(e) => {
+            tracing::error!("paste_last: failed to read history: {e}");
+            None
+        }
+    };
+    let Some(text) = text.filter(|t| !t.is_empty()) else {
+        tracing::info!("paste_last: no history");
+        show_overlay_message(pipeline, handle, "履歴がありません");
+        return;
+    };
+    tracing::info!(
+        "paste_last: inserting last transcription ({} chars)",
+        text.len()
+    );
+    let _ = handle.run_on_main_thread(move || {
+        if let Err(e) = coatype_lib::injector::insert(&text) {
+            tracing::error!("paste_last: inject error: {e}");
+        }
+    });
+}
+
+/// 録音していないときに、オーバーレイに短いメッセージを数秒表示する。
+fn show_overlay_message(pipeline: &Arc<Pipeline>, handle: &tauri::AppHandle, msg: &str) {
+    if pipeline.is_recording() {
+        return;
+    }
+    let _ = handle.emit("overlay-error", msg.to_string());
+    show_overlay_panel(handle);
+    let pipeline = pipeline.clone();
+    let handle = handle.clone();
+    let gen_before = pipeline.current_task_gen();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // 表示中に録音や処理が始まっていたら、そちらの表示を消さない
+        if pipeline.is_recording() || pipeline.current_task_gen() != gen_before {
+            return;
+        }
+        let _ = handle.emit("recording-state", "idle");
+        if let Some(w) = handle.get_webview_window("overlay") {
+            let _ = w.hide();
+        }
+    });
 }
 
 /// 処理エラーをオーバーレイに表示しておく時間。

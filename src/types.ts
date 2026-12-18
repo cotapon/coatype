@@ -8,7 +8,7 @@ export interface ProviderConfig {
 }
 
 /** "unknown" は Rust 側 `#[serde(other)] Unknown` に対応する (将来のアクション種別が来ても壊れない)。 */
-export type ActionKind = "start_record" | "hands_free" | "cancel" | "unknown";
+export type ActionKind = "start_record" | "hands_free" | "cancel" | "paste_last" | "unknown";
 
 export interface KeyBinding {
   id: string;
@@ -60,6 +60,7 @@ export const ACTION_LABELS: Record<ActionKind, string> = {
   start_record: "録音",
   hands_free: "ハンズフリー",
   cancel: "キャンセル",
+  paste_last: "直前の結果を貼り付け",
   unknown: "不明",
 };
 
@@ -256,6 +257,9 @@ export function detectImeConflict(combo: string): boolean {
   if (parts.length < 2) return false;
   const hasShift = parts.some((p) => p === "leftshift" || p === "rightshift" || p === "shift");
   if (!hasShift) return false;
+  // ⌘ / Ctrl を含むコンボ (⌘⇧V 等) は IME に文字入力として消費されない
+  const hasCmdOrCtrl = parts.some((p) => /(meta|cmd|control|ctrl)/.test(p));
+  if (hasCmdOrCtrl) return false;
   const last = parts[parts.length - 1];
   return (last.length === 1 && /[a-z]/.test(last)) || last === "space";
 }

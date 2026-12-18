@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, CGKeyCode};
+use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, CGKeyCode, EventField};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use std::time::Duration;
 
@@ -24,6 +24,11 @@ pub fn send_paste() -> Result<()> {
         let ev = CGEvent::new_keyboard_event(source.clone(), keycode, down)
             .map_err(|_| anyhow!("キーイベントの作成に失敗しました"))?;
         ev.set_flags(flags);
+        // CoAType 自身の合成イベントだと分かるよう印を付ける (vendor rdev の grab が無視する)
+        ev.set_integer_value_field(
+            EventField::EVENT_SOURCE_USER_DATA,
+            rdev::COATYPE_SYNTHETIC_EVENT_MARKER,
+        );
         ev.post(CGEventTapLocation::HID);
         std::thread::sleep(Duration::from_millis(8));
         Ok(())

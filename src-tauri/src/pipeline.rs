@@ -63,6 +63,11 @@ impl Pipeline {
         self.task_gen.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// 現在までに採番された世代数。処理タスクが新しく始まったかの比較に使う。
+    pub fn current_task_gen(&self) -> u64 {
+        self.task_gen.load(Ordering::Relaxed)
+    }
+
     /// `gen` が最後に採番された世代か (後から新しい処理タスクが始まっていないか)。
     pub fn is_latest_task_gen(&self, gen: u64) -> bool {
         self.task_gen.load(Ordering::Relaxed) == gen + 1

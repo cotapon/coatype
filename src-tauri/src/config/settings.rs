@@ -15,6 +15,8 @@ pub enum ActionKind {
     StartRecord,
     HandsFree,
     Cancel,
+    /// 直近の文字起こし結果をもう一度入力する
+    PasteLast,
     #[serde(other)]
     Unknown,
 }
@@ -63,6 +65,10 @@ pub struct Settings {
     /// 非対応アプリではクリップボード経由の貼り付けにフォールバックする。
     #[serde(default = "default_true")]
     pub direct_insert: bool,
+    /// 「直前の結果を貼り付け」の既定キーを追加済みか (既存ユーザーへの一度きりの追加用)。
+    /// 追加後にユーザーが削除しても再追加しない。
+    #[serde(default)]
+    pub paste_last_added: bool,
     // 旧 api_base フィールドの読み取り専用エイリアス
     #[serde(default, rename = "api_base", skip_serializing_if = "Option::is_none")]
     pub legacy_api_base: Option<String>,
@@ -118,6 +124,26 @@ fn default_combo() -> &'static str {
     "rightoption"
 }
 
+/// 「直前の結果を貼り付け」の既定キー: macOS は ⌘⇧V、Windows は Ctrl+Shift+V。
+/// (Shift / ⌘ / Ctrl は左右どちらでも一致する)
+#[cfg(target_os = "windows")]
+fn default_paste_last_combo() -> &'static str {
+    "leftcontrol+leftshift+v"
+}
+#[cfg(not(target_os = "windows"))]
+fn default_paste_last_combo() -> &'static str {
+    "leftmeta+leftshift+v"
+}
+
+fn default_paste_last_binding() -> KeyBinding {
+    KeyBinding {
+        id: "default-paste-last".to_string(),
+        action: ActionKind::PasteLast,
+        combo: default_paste_last_combo().to_string(),
+        enabled: true,
+    }
+}
+
 /// combo 文字列を実行 OS に合わせて正規化する。
 ///
 /// Mac で作成された設定 (leftmeta/rightmeta = Command, fn) が Windows に持ち込まれた場合、
@@ -151,12 +177,15 @@ impl Default for Settings {
         let base = Self::default_base();
         Self {
             language: "ja".into(),
-            bindings: vec![KeyBinding {
-                id: "default-0".to_string(),
-                action: ActionKind::StartRecord,
-                combo: default_combo().to_string(),
-                enabled: true,
-            }],
+            bindings: vec![
+                KeyBinding {
+                    id: "default-0".to_string(),
+                    action: ActionKind::StartRecord,
+                    combo: default_combo().to_string(),
+                    enabled: true,
+                },
+                default_paste_last_binding(),
+            ],
             translate_mode: false,
             translate_model: None,
             stt: ProviderConfig {
@@ -167,6 +196,7 @@ impl Default for Settings {
             show_overlay: true,
             double_tap_hands_free: true,
             direct_insert: true,
+            paste_last_added: true,
             legacy_api_base: None,
             shortcut: None,
             trigger_mode: None,
@@ -216,6 +246,18 @@ impl Settings {
             // bindings が既にある場合は旧フィールドを消すだけ
             self.shortcut = None;
             self.trigger_mode = None;
+        }
+
+        // 既存ユーザーに「直前の結果を貼り付け」の既定キーを一度だけ追加する
+        if !self.paste_last_added {
+            if !self
+                .bindings
+                .iter()
+                .any(|b| b.action == ActionKind::PasteLast)
+            {
+                self.bindings.push(default_paste_last_binding());
+            }
+            self.paste_last_added = true;
         }
 
         // OS 間で持ち込まれた combo (Mac の Meta/fn 等) を実行 OS に合わせて正規化する。
@@ -284,9 +326,11 @@ mod tests {
     fn default_settings_are_sane() {
         let s = Settings::default();
         assert_eq!(s.language, "ja");
-        assert_eq!(s.bindings.len(), 1);
+        assert_eq!(s.bindings.len(), 2);
         assert_eq!(s.bindings[0].combo, default_combo());
         assert!(matches!(s.bindings[0].action, ActionKind::StartRecord));
+        assert!(matches!(s.bindings[1].action, ActionKind::PasteLast));
+        assert_eq!(s.bindings[1].combo, default_paste_last_combo());
         assert_eq!(s.stt.model, "");
     }
 
@@ -364,7 +408,7 @@ mod tests {
         }"#;
         let mut s: Settings = serde_json::from_str(json).unwrap();
         s.migrate_legacy();
-        assert_eq!(s.bindings.len(), 1);
+        assert_eq!(s.bindings.len(), 2);
         assert_eq!(s.bindings[0].combo, "rightoption");
         assert!(matches!(s.bindings[0].action, ActionKind::StartRecord));
         assert!(s.shortcut.is_none());
@@ -381,7 +425,7 @@ mod tests {
         }"#;
         let mut s: Settings = serde_json::from_str(json).unwrap();
         s.migrate_legacy();
-        assert_eq!(s.bindings.len(), 1);
+        assert_eq!(s.bindings.len(), 2);
         assert_eq!(s.bindings[0].combo, "f5");
         assert!(matches!(s.bindings[0].action, ActionKind::HandsFree));
     }
@@ -399,7 +443,7 @@ mod tests {
         }"#;
         let mut s: Settings = serde_json::from_str(json).unwrap();
         s.migrate_legacy();
-        assert_eq!(s.bindings.len(), 1);
+        assert_eq!(s.bindings.len(), 2);
         assert_eq!(s.bindings[0].id, "b1");
     }
 
@@ -459,7 +503,7 @@ mod tests {
         }"#;
         let mut s: Settings = serde_json::from_str(json).unwrap();
         s.migrate_legacy();
-        assert_eq!(s.bindings.len(), 2);
+        assert_eq!(s.bindings.len(), 3);
         assert_eq!(s.bindings[0].id, "b1");
         assert_eq!(s.bindings[1].action, ActionKind::Cancel);
         assert_eq!(s.stt.model, "whisper-1");
@@ -556,5 +600,27 @@ mod tests {
         let path = dir.path().join("settings.json");
         let _ = Settings::load(&path);
         assert!(!dir.path().join("settings.json.bak").exists());
+    }
+
+    #[test]
+    fn paste_last_is_added_once_to_existing_settings() {
+        let json = r#"{
+            "language": "ja",
+            "translate_mode": false,
+            "bindings": [
+                {"id": "b1", "action": "start_record", "combo": "rightoption", "enabled": true}
+            ]
+        }"#;
+        let mut s: Settings = serde_json::from_str(json).unwrap();
+        s.migrate_legacy();
+        assert_eq!(s.bindings[1].action, ActionKind::PasteLast);
+        assert!(s.paste_last_added);
+
+        // ユーザーが削除した後は再追加しない
+        s.bindings.retain(|b| b.action != ActionKind::PasteLast);
+        let saved = serde_json::to_string(&s).unwrap();
+        let mut s: Settings = serde_json::from_str(&saved).unwrap();
+        s.migrate_legacy();
+        assert_eq!(s.bindings.len(), 1);
     }
 }

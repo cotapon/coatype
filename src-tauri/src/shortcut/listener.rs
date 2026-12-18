@@ -24,6 +24,8 @@ pub enum ShortcutEvent {
         binding_id: String,
     },
     Cancel,
+    /// 直近の文字起こし結果をもう一度入力する
+    PasteLast,
 }
 
 #[derive(Debug, Clone)]
@@ -43,8 +45,15 @@ impl ShortcutKey {
                 // 最後に押しても全キーが揃った瞬間に一致する。
                 // is_part を必須にすることで、コンボ成立中に無関係なキーを押しても
                 // 再発火しない(HandsFree / Cancel の誤発火防止)。
-                let is_part = *key == pressed || modifiers.contains(&pressed);
-                is_part && held.contains(key) && modifiers.iter().all(|m| held.contains(m))
+                // コンボ内の Shift / ⌘ / Ctrl は左右どちらでも一致させる (⌘⇧V を右 Shift で
+                // 押しても効くように)。Option は単独キーとして左右を区別して使うため区別したまま。
+                let is_part =
+                    *key == pressed || modifiers.iter().any(|m| same_modifier(*m, pressed));
+                is_part
+                    && held.contains(key)
+                    && modifiers
+                        .iter()
+                        .all(|m| held.iter().any(|h| same_modifier(*m, *h)))
             }
         }
     }
@@ -52,9 +61,26 @@ impl ShortcutKey {
     fn is_part_of(&self, k: Key) -> bool {
         match self {
             ShortcutKey::Single(sk) => *sk == k,
-            ShortcutKey::Combo { modifiers, key } => *key == k || modifiers.contains(&k),
+            ShortcutKey::Combo { modifiers, key } => {
+                *key == k || modifiers.iter().any(|m| same_modifier(*m, k))
+            }
         }
     }
+}
+
+/// コンボの修飾キーとして同一視するか (Shift / Meta / Control は左右を区別しない)。
+fn same_modifier(a: Key, b: Key) -> bool {
+    use Key::*;
+    a == b
+        || matches!(
+            (a, b),
+            (ShiftLeft, ShiftRight)
+                | (ShiftRight, ShiftLeft)
+                | (MetaLeft, MetaRight)
+                | (MetaRight, MetaLeft)
+                | (ControlLeft, ControlRight)
+                | (ControlRight, ControlLeft)
+        )
 }
 
 pub struct RegisteredBinding {
@@ -76,6 +102,10 @@ pub struct KeyTracker {
     /// 他の常駐アプリ (Aqua Voice 等) に KeyRelease を握り潰されたことを意味する。
     /// Windows はキーリピートがそのまま届くため無効にする。
     recover_missed_release: bool,
+    /// 他のアプリに渡さず握り潰したキー。押下を握り潰したキーは解放も握り潰す。
+    swallowed_keys: HashSet<Key>,
+    /// 直前に処理したイベントを握り潰すべきか ([`Self::should_swallow`])。
+    swallow_last: bool,
 }
 
 impl KeyTracker {
@@ -84,7 +114,18 @@ impl KeyTracker {
             held_keys: HashSet::new(),
             binding_held: HashMap::new(),
             recover_missed_release,
+            swallowed_keys: HashSet::new(),
+            swallow_last: false,
         }
+    }
+
+    /// 直前の `on_event` のイベントを他のアプリに渡さず握り潰すべきか。
+    ///
+    /// CoAType は基本的にキーを奪わないが、「直前の結果を貼り付け」(⌘⇧V 等) は
+    /// 貼り付け先アプリの同じショートカット (「書式なしで貼り付け」等) と二重に
+    /// 動かないよう、一致したキーを握り潰す。
+    pub fn should_swallow(&self) -> bool {
+        self.swallow_last
     }
 
     pub fn on_event(
@@ -93,6 +134,7 @@ impl KeyTracker {
         bindings: &[RegisteredBinding],
     ) -> Vec<ShortcutEvent> {
         let mut out = Vec::new();
+        self.swallow_last = false;
         match *event_type {
             EventType::KeyPress(k) => {
                 let mut already_held = self.held_keys.contains(&k);
@@ -145,6 +187,14 @@ impl KeyTracker {
                                 out.push(ShortcutEvent::Cancel);
                             }
                         }
+                        ActionKind::PasteLast => {
+                            // キーリピート (Windows) も含めて握り潰し、発火は最初の押下だけ
+                            self.swallow_last = true;
+                            self.swallowed_keys.insert(k);
+                            if !already_held {
+                                out.push(ShortcutEvent::PasteLast);
+                            }
+                        }
                         ActionKind::Unknown => {}
                     }
                 }
@@ -157,6 +207,9 @@ impl KeyTracker {
 
     fn release(&mut self, k: Key, bindings: &[RegisteredBinding], out: &mut Vec<ShortcutEvent>) {
         self.held_keys.remove(&k);
+        if self.swallowed_keys.remove(&k) {
+            self.swallow_last = true;
+        }
         for binding in bindings.iter().filter(|b| b.enabled) {
             if binding.action == ActionKind::StartRecord {
                 let held = self.binding_held.entry(binding.id.clone()).or_insert(false);
@@ -208,15 +261,29 @@ pub fn start(
                     return Some(event);
                 }
 
-                let events = {
+                // CoAType 自身が送った貼り付けキー (⌘V / Ctrl+V) の押下には反応しない。
+                // ユーザーが ⌘⇧ を押したままだと ⌘⇧V に一致して再発火するため。
+                if matches!(event.event_type, EventType::KeyPress(_))
+                    && crate::injector::is_injecting()
+                {
+                    return Some(event);
+                }
+
+                let (events, swallow) = {
                     let bindings_guard = lock_or_recover(&bindings);
-                    tracker.on_event(&event.event_type, &bindings_guard)
+                    let events = tracker.on_event(&event.event_type, &bindings_guard);
+                    (events, tracker.should_swallow())
                 };
                 for ev in events {
                     let _ = tx.send(ev);
                 }
-                // CoAType はキーを奪わない: 他のアプリにもそのまま流す
-                Some(event)
+                // CoAType は基本的にキーを奪わず他のアプリにもそのまま流す
+                // (例外は「直前の結果を貼り付け」のキーのみ)
+                if swallow {
+                    None
+                } else {
+                    Some(event)
+                }
             });
 
             if let Err(e) = result {
@@ -561,5 +628,42 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn tracker_paste_last_fires_once_and_swallows_key() {
+        let b = vec![binding("p", ActionKind::PasteLast, "leftmeta+leftshift+v")];
+        let mut t = KeyTracker::new(false);
+        t.on_event(&EventType::KeyPress(Key::MetaLeft), &b);
+        assert!(!t.should_swallow(), "修飾キーは握り潰さない");
+        // 右 Shift でも一致する
+        t.on_event(&EventType::KeyPress(Key::ShiftRight), &b);
+        let ev = t.on_event(&EventType::KeyPress(Key::KeyV), &b);
+        assert!(
+            matches!(ev.as_slice(), [ShortcutEvent::PasteLast]),
+            "{ev:?}"
+        );
+        assert!(t.should_swallow());
+        // キーリピート (Windows): 発火しないが握り潰す
+        let ev = t.on_event(&EventType::KeyPress(Key::KeyV), &b);
+        assert!(ev.is_empty());
+        assert!(t.should_swallow());
+        // V の解放も握り潰し、修飾キーの解放は通す
+        t.on_event(&EventType::KeyRelease(Key::KeyV), &b);
+        assert!(t.should_swallow());
+        t.on_event(&EventType::KeyRelease(Key::ShiftRight), &b);
+        assert!(!t.should_swallow());
+    }
+
+    #[test]
+    fn tracker_plain_v_and_cmd_v_are_not_swallowed() {
+        let b = vec![binding("p", ActionKind::PasteLast, "leftmeta+leftshift+v")];
+        let mut t = KeyTracker::new(false);
+        let ev = t.on_event(&EventType::KeyPress(Key::KeyV), &b);
+        assert!(ev.is_empty() && !t.should_swallow());
+        t.on_event(&EventType::KeyRelease(Key::KeyV), &b);
+        t.on_event(&EventType::KeyPress(Key::MetaLeft), &b);
+        let ev = t.on_event(&EventType::KeyPress(Key::KeyV), &b);
+        assert!(ev.is_empty() && !t.should_swallow());
     }
 }

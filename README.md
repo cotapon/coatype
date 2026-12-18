@@ -16,6 +16,7 @@
 
 - **Push-to-Talk / Toggle** — ショートカットキー長押しまたはトグルで録音
 - **ダブルタップでハンズフリー** — 録音キーを素早く2回押すとキーを離しても録音を継続し、もう一度押すと停止（設定でオフ可）
+- **直前の結果を貼り付け** — `⌘⇧V`（Windows は `Ctrl+Shift+V`）で最後の文字起こし結果をもう一度入力（キーは変更可）
 - **OpenAI互換 STT 対応** — OpenAI Whisper・Groq・ローカル Whisper サーバーなど、OpenAI互換の `/v1/audio/transcriptions` エンドポイントを持つ任意のサービスを利用可能
 - **英語翻訳モード** — `/v1/audio/translations` エンドポイントで日本語→英語翻訳
 - **カスタム辞書** — CSV / Dragon TXT 形式で固定文字列置換ルールを管理
