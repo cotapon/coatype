@@ -1076,10 +1076,16 @@ function KeybindingsSection({
           か、録音キーを押しながらハンズフリー開始キーを押しても始められます。
         </p>
       )}
-      {bindings.some((b) => b.action === "paste_last" && b.enabled) && (
+      {bindings.some((b) => b.action === "paste_last" && b.enabled) ? (
         <p className="mt-1 text-xs text-muted">
-          「直前の結果を貼り付け」は最後の文字起こし結果を入力します。このキーは CoAType
-          が優先するため、アプリ側の同じショートカット (例: 書式なしで貼り付け) は使えなくなります。
+          「直前の結果を貼り付け」は最後の文字起こし結果をもう一度入力します。このキーは CoAType
+          が優先するため、アプリ側で同じキーに割り当てられた操作は使えなくなります (⌘⇧V /
+          Ctrl+Shift+V など、アプリでよく使うキーは避けてください)。
+        </p>
+      ) : (
+        <p className="mt-1 text-xs text-muted">
+          「キーバインドを追加」から「直前の結果を貼り付け」を割り当てると、最後の文字起こし結果を
+          もう一度入力できます。過去の結果は「履歴」からコピーすることもできます。
         </p>
       )}
 

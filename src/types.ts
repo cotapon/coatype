@@ -257,7 +257,7 @@ export function detectImeConflict(combo: string): boolean {
   if (parts.length < 2) return false;
   const hasShift = parts.some((p) => p === "leftshift" || p === "rightshift" || p === "shift");
   if (!hasShift) return false;
-  // ⌘ / Ctrl を含むコンボ (⌘⇧V 等) は IME に文字入力として消費されない
+  // ⌘ / Ctrl を含むコンボ (⌘⇧V / ⌃⌘V 等) は IME に文字入力として消費されない
   const hasCmdOrCtrl = parts.some((p) => /(meta|cmd|control|ctrl)/.test(p));
   if (hasCmdOrCtrl) return false;
   const last = parts[parts.length - 1];

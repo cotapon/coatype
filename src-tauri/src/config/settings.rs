@@ -124,25 +124,36 @@ fn default_combo() -> &'static str {
     "rightoption"
 }
 
-/// 「直前の結果を貼り付け」の既定キー: macOS は ⌘⇧V、Windows は Ctrl+Shift+V。
-/// (Shift / ⌘ / Ctrl は左右どちらでも一致する)
-#[cfg(target_os = "windows")]
-fn default_paste_last_combo() -> &'static str {
-    "leftcontrol+leftshift+v"
-}
+const PASTE_LAST_ID: &str = "default-paste-last";
+
+/// 「直前の結果を貼り付け」の既定キー。このキーは貼り付け先アプリに渡さないため、
+/// アプリでよく使われるキーは避ける:
+/// - ⌘⇧V / Ctrl+Shift+V は「書式なしで貼り付け」(Chrome/Slack/Notion 等)、
+///   Windows Terminal では通常の貼り付け
+/// - Ctrl+Alt+V は Office の「形式を選択して貼り付け」、配列によっては AltGr+V
+///
+/// macOS は ⌃⌘V (⌃⌘ の組み合わせは標準ではほとんど使われない)。Windows は衝突しない
+/// 無難なキーが無いため既定では割り当てない (ユーザーが設定画面で追加する)。
 #[cfg(not(target_os = "windows"))]
-fn default_paste_last_combo() -> &'static str {
-    "leftmeta+leftshift+v"
+fn default_paste_last_combo() -> Option<&'static str> {
+    Some("leftcontrol+leftmeta+v")
+}
+#[cfg(target_os = "windows")]
+fn default_paste_last_combo() -> Option<&'static str> {
+    None
 }
 
-fn default_paste_last_binding() -> KeyBinding {
-    KeyBinding {
-        id: "default-paste-last".to_string(),
+fn default_paste_last_binding() -> Option<KeyBinding> {
+    default_paste_last_combo().map(|combo| KeyBinding {
+        id: PASTE_LAST_ID.to_string(),
         action: ActionKind::PasteLast,
-        combo: default_paste_last_combo().to_string(),
+        combo: combo.to_string(),
         enabled: true,
-    }
+    })
 }
+
+/// 開発版で一時的に既定にしていた、アプリと衝突するキー。
+const OLD_PASTE_LAST_COMBOS: &[&str] = &["leftmeta+leftshift+v", "leftcontrol+leftshift+v"];
 
 /// combo 文字列を実行 OS に合わせて正規化する。
 ///
@@ -175,17 +186,16 @@ fn normalize_combo_for(combo: &str, is_windows: bool) -> String {
 impl Default for Settings {
     fn default() -> Self {
         let base = Self::default_base();
+        let mut bindings = vec![KeyBinding {
+            id: "default-0".to_string(),
+            action: ActionKind::StartRecord,
+            combo: default_combo().to_string(),
+            enabled: true,
+        }];
+        bindings.extend(default_paste_last_binding());
         Self {
             language: "ja".into(),
-            bindings: vec![
-                KeyBinding {
-                    id: "default-0".to_string(),
-                    action: ActionKind::StartRecord,
-                    combo: default_combo().to_string(),
-                    enabled: true,
-                },
-                default_paste_last_binding(),
-            ],
+            bindings,
             translate_mode: false,
             translate_model: None,
             stt: ProviderConfig {
@@ -248,6 +258,22 @@ impl Settings {
             self.trigger_mode = None;
         }
 
+        // 開発版で自動追加した衝突キー (⌘⇧V / Ctrl+Shift+V) を現在の既定に置き換える。
+        // ユーザーが自分で設定したバインド (id が異なる) は変更しない。
+        let new_default = default_paste_last_binding();
+        self.bindings.retain_mut(|b| {
+            if b.id != PASTE_LAST_ID || !OLD_PASTE_LAST_COMBOS.contains(&b.combo.as_str()) {
+                return true;
+            }
+            match &new_default {
+                Some(d) => {
+                    b.combo = d.combo.clone();
+                    true
+                }
+                None => false,
+            }
+        });
+
         // 既存ユーザーに「直前の結果を貼り付け」の既定キーを一度だけ追加する
         if !self.paste_last_added {
             if !self
@@ -255,7 +281,7 @@ impl Settings {
                 .iter()
                 .any(|b| b.action == ActionKind::PasteLast)
             {
-                self.bindings.push(default_paste_last_binding());
+                self.bindings.extend(default_paste_last_binding());
             }
             self.paste_last_added = true;
         }
@@ -326,11 +352,13 @@ mod tests {
     fn default_settings_are_sane() {
         let s = Settings::default();
         assert_eq!(s.language, "ja");
-        assert_eq!(s.bindings.len(), 2);
+        assert_eq!(s.bindings.len(), 1 + paste_last_default_count());
         assert_eq!(s.bindings[0].combo, default_combo());
         assert!(matches!(s.bindings[0].action, ActionKind::StartRecord));
-        assert!(matches!(s.bindings[1].action, ActionKind::PasteLast));
-        assert_eq!(s.bindings[1].combo, default_paste_last_combo());
+        if let Some(combo) = default_paste_last_combo() {
+            assert!(matches!(s.bindings[1].action, ActionKind::PasteLast));
+            assert_eq!(s.bindings[1].combo, combo);
+        }
         assert_eq!(s.stt.model, "");
     }
 
@@ -408,7 +436,7 @@ mod tests {
         }"#;
         let mut s: Settings = serde_json::from_str(json).unwrap();
         s.migrate_legacy();
-        assert_eq!(s.bindings.len(), 2);
+        assert_eq!(s.bindings.len(), 1 + paste_last_default_count());
         assert_eq!(s.bindings[0].combo, "rightoption");
         assert!(matches!(s.bindings[0].action, ActionKind::StartRecord));
         assert!(s.shortcut.is_none());
@@ -425,7 +453,7 @@ mod tests {
         }"#;
         let mut s: Settings = serde_json::from_str(json).unwrap();
         s.migrate_legacy();
-        assert_eq!(s.bindings.len(), 2);
+        assert_eq!(s.bindings.len(), 1 + paste_last_default_count());
         assert_eq!(s.bindings[0].combo, "f5");
         assert!(matches!(s.bindings[0].action, ActionKind::HandsFree));
     }
@@ -443,7 +471,7 @@ mod tests {
         }"#;
         let mut s: Settings = serde_json::from_str(json).unwrap();
         s.migrate_legacy();
-        assert_eq!(s.bindings.len(), 2);
+        assert_eq!(s.bindings.len(), 1 + paste_last_default_count());
         assert_eq!(s.bindings[0].id, "b1");
     }
 
@@ -503,7 +531,7 @@ mod tests {
         }"#;
         let mut s: Settings = serde_json::from_str(json).unwrap();
         s.migrate_legacy();
-        assert_eq!(s.bindings.len(), 3);
+        assert_eq!(s.bindings.len(), 2 + paste_last_default_count());
         assert_eq!(s.bindings[0].id, "b1");
         assert_eq!(s.bindings[1].action, ActionKind::Cancel);
         assert_eq!(s.stt.model, "whisper-1");
@@ -602,6 +630,24 @@ mod tests {
         assert!(!dir.path().join("settings.json.bak").exists());
     }
 
+    /// 既定で追加される「直前の結果を貼り付け」の数 (Windows は既定キー無し)。
+    fn paste_last_default_count() -> usize {
+        usize::from(default_paste_last_combo().is_some())
+    }
+
+    #[test]
+    fn default_paste_last_avoids_app_shortcuts() {
+        let combo = default_paste_last_combo();
+        if cfg!(target_os = "windows") {
+            assert_eq!(combo, None);
+        } else {
+            assert_eq!(combo, Some("leftcontrol+leftmeta+v"));
+        }
+        for old in OLD_PASTE_LAST_COMBOS {
+            assert_ne!(combo, Some(*old));
+        }
+    }
+
     #[test]
     fn paste_last_is_added_once_to_existing_settings() {
         let json = r#"{
@@ -613,7 +659,11 @@ mod tests {
         }"#;
         let mut s: Settings = serde_json::from_str(json).unwrap();
         s.migrate_legacy();
-        assert_eq!(s.bindings[1].action, ActionKind::PasteLast);
+        assert_eq!(s.bindings.len(), 1 + paste_last_default_count());
+        if let Some(combo) = default_paste_last_combo() {
+            assert_eq!(s.bindings[1].action, ActionKind::PasteLast);
+            assert_eq!(s.bindings[1].combo, combo);
+        }
         assert!(s.paste_last_added);
 
         // ユーザーが削除した後は再追加しない
@@ -622,5 +672,30 @@ mod tests {
         let mut s: Settings = serde_json::from_str(&saved).unwrap();
         s.migrate_legacy();
         assert_eq!(s.bindings.len(), 1);
+    }
+
+    #[test]
+    fn old_colliding_paste_last_default_is_replaced() {
+        let json = r#"{
+            "language": "ja",
+            "translate_mode": false,
+            "paste_last_added": true,
+            "bindings": [
+                {"id": "b1", "action": "start_record", "combo": "rightoption", "enabled": true},
+                {"id": "default-paste-last", "action": "paste_last", "combo": "leftmeta+leftshift+v", "enabled": true},
+                {"id": "mine", "action": "paste_last", "combo": "leftmeta+leftshift+v", "enabled": true}
+            ]
+        }"#;
+        let mut s: Settings = serde_json::from_str(json).unwrap();
+        s.migrate_legacy();
+        let auto = s.bindings.iter().find(|b| b.id == PASTE_LAST_ID);
+        assert_eq!(
+            auto.map(|b| b.combo.as_str()),
+            default_paste_last_combo(),
+            "自動追加した衝突キーは現在の既定に置き換わる (Windows は削除)"
+        );
+        // ユーザー自身が追加したバインドは変更しない (Windows では Meta→Ctrl の正規化のみ)
+        let mine = s.bindings.iter().find(|b| b.id == "mine").unwrap();
+        assert!(mine.combo.ends_with("+leftshift+v"));
     }
 }
