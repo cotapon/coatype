@@ -594,6 +594,12 @@ function GeneralPane({
             isSelected={settings.double_tap_hands_free}
             onChange={(v) => set({ double_tap_hands_free: v })}
           />
+          <OptionRow
+            title="クリップボードを使わずに入力する"
+            description="対応しているアプリでは文字を直接入力し、クリップボードの内容を変更しません。対応していないアプリ (一部のブラウザ・ターミナル等) ではこれまでどおり貼り付けで入力します"
+            isSelected={settings.direct_insert}
+            onChange={(v) => set({ direct_insert: v })}
+          />
         </Panel>
       </Section>
 

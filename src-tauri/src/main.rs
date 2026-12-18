@@ -92,6 +92,7 @@ fn main() {
 
             let double_tap_hands_free_arc = Arc::new(AtomicBool::new(settings.double_tap_hands_free));
             app.manage(DoubleTapHandsFree(double_tap_hands_free_arc.clone()));
+            coatype_lib::injector::set_direct_insert(settings.direct_insert);
 
             app.manage(MicTest(Mutex::new(Recorder::new())));
 

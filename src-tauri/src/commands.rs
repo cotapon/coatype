@@ -69,6 +69,8 @@ pub async fn save_settings(
         .0
         .store(settings.double_tap_hands_free, Ordering::Relaxed);
 
+    crate::injector::set_direct_insert(settings.direct_insert);
+
     Ok(())
 }
 

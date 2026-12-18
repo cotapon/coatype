@@ -27,6 +27,8 @@ export interface Settings {
   show_overlay: boolean;
   /** 録音キーを素早く2回押すとキーを離しても録音を継続する (ハンズフリー確定)。 */
   double_tap_hands_free: boolean;
+  /** 対応アプリではクリップボードを使わず直接入力する (非対応アプリは貼り付けにフォールバック)。 */
+  direct_insert: boolean;
   /** 選択中の入力デバイス名。null ならシステムのデフォルトマイクを使う。 */
   input_device?: string | null;
 }

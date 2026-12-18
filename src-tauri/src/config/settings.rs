@@ -59,6 +59,10 @@ pub struct Settings {
     /// PTT キーのダブルタップでハンズフリーモードに入る機能の有効/無効。
     #[serde(default = "default_true")]
     pub double_tap_hands_free: bool,
+    /// 対応アプリではクリップボードを使わずアクセシビリティ API で直接入力する。
+    /// 非対応アプリではクリップボード経由の貼り付けにフォールバックする。
+    #[serde(default = "default_true")]
+    pub direct_insert: bool,
     // 旧 api_base フィールドの読み取り専用エイリアス
     #[serde(default, rename = "api_base", skip_serializing_if = "Option::is_none")]
     pub legacy_api_base: Option<String>,
@@ -162,6 +166,7 @@ impl Default for Settings {
             },
             show_overlay: true,
             double_tap_hands_free: true,
+            direct_insert: true,
             legacy_api_base: None,
             shortcut: None,
             trigger_mode: None,
@@ -338,6 +343,7 @@ mod tests {
         }"#;
         let s: Settings = serde_json::from_str(json).unwrap();
         assert!(s.double_tap_hands_free);
+        assert!(s.direct_insert);
     }
 
     #[test]

@@ -2,11 +2,13 @@
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_ax;
 #[cfg(target_os = "windows")]
 mod windows;
 
 use crate::util::lock_or_recover;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -29,14 +31,37 @@ struct PendingRestore {
 
 static PENDING: Mutex<Option<PendingRestore>> = Mutex::new(None);
 static GEN: AtomicU64 = AtomicU64::new(0);
+static DIRECT_INSERT: AtomicBool = AtomicBool::new(true);
+
+/// 設定「クリップボードを使わずに入力する」を反映する。
+pub fn set_direct_insert(enabled: bool) {
+    DIRECT_INSERT.store(enabled, Ordering::Relaxed);
+}
 
 pub fn insert(text: &str) -> anyhow::Result<()> {
+    // クリップボードは他のアプリ (クリップボード管理ツール・別の音声入力アプリ等) も
+    // 書き換えるため、貼り付けの瞬間に無関係な内容に差し替わる恐れがある。
+    // 対応アプリではクリップボードを使わずに直接入力する。
+    #[cfg(target_os = "macos")]
+    if DIRECT_INSERT.load(Ordering::Relaxed) && macos_ax::insert(text) {
+        return Ok(());
+    }
+
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let mut clipboard = arboard::Clipboard::new()?;
         let original = take_original(clipboard.get_text().ok());
-        clipboard.set_text(text)?;
+        set_clipboard(&mut clipboard, text)?;
         std::thread::sleep(Duration::from_millis(50));
+        // 待っている間に他のアプリがクリップボードを書き換えていたら入れ直す
+        for _ in 0..3 {
+            if clipboard.get_text().ok().as_deref() == Some(text) {
+                break;
+            }
+            tracing::warn!("inject: clipboard was changed by another app, setting again");
+            set_clipboard(&mut clipboard, text)?;
+            std::thread::sleep(Duration::from_millis(30));
+        }
 
         #[cfg(target_os = "macos")]
         let sent = macos::send_paste();
@@ -51,6 +76,20 @@ pub fn insert(text: &str) -> anyhow::Result<()> {
         let _ = text;
         anyhow::bail!("unsupported platform");
     }
+}
+
+/// 挿入用テキストをクリップボードに入れる。macOS ではクリップボード管理ツールの
+/// 履歴に残らないよう「一時的な内容」として書き込む。
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn set_clipboard(clipboard: &mut arboard::Clipboard, text: &str) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use arboard::SetExtApple;
+        clipboard.set().exclude_from_history().text(text)?;
+    }
+    #[cfg(target_os = "windows")]
+    clipboard.set_text(text)?;
+    Ok(())
 }
 
 /// 今回の挿入前の「ユーザー本来のクリップボード内容」を決める。
