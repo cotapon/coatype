@@ -486,6 +486,7 @@ version = "1.2.2"
 dependencies = [
  "anyhow",
  "arboard",
+ "core-graphics 0.23.2",
  "cpal",
  "csv",
  "dotenvy",
