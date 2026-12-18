@@ -22,7 +22,7 @@ use tauri::{Emitter, Manager};
 
 fn main() {
     dotenvy::dotenv().ok();
-    tracing_subscriber::fmt::init();
+    init_logging();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -373,6 +373,74 @@ fn show_overlay_panel(handle: &tauri::AppHandle) {
     });
 }
 
+/// ログを標準出力とログファイルの両方に出す。
+///
+/// 配布版の .app は標準出力が見えないため、「処理中のまま止まった」等の不具合を
+/// 後から調べられるようファイルにも残す。起動時に 2MB を超えていたら 1 世代だけ退避する。
+/// 保存先: macOS は ~/Library/Logs/jp.co.cotapon.coatype/coatype.log
+///         Windows は %LOCALAPPDATA%\jp.co.cotapon.coatype\logs\coatype.log
+fn init_logging() {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let stdout_layer = tracing_subscriber::fmt::layer();
+    let file_layer = log_file_path().and_then(|path| {
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 2 * 1024 * 1024 {
+            let _ = std::fs::rename(&path, path.with_extension("log.1"));
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok()?;
+        Some(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(Mutex::new(file)),
+        )
+    });
+    let _ = tracing_subscriber::registry()
+        .with(tracing_subscriber::filter::LevelFilter::INFO)
+        .with(stdout_layer)
+        .with(file_layer)
+        .try_init();
+}
+
+fn log_file_path() -> Option<std::path::PathBuf> {
+    const ID: &str = "jp.co.cotapon.coatype";
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")?;
+        Some(
+            std::path::PathBuf::from(home)
+                .join("Library/Logs")
+                .join(ID)
+                .join("coatype.log"),
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")?;
+        Some(
+            std::path::PathBuf::from(base)
+                .join(ID)
+                .join("logs")
+                .join("coatype.log"),
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let home = std::env::var_os("HOME")?;
+        Some(
+            std::path::PathBuf::from(home)
+                .join(".local/state")
+                .join(ID)
+                .join("coatype.log"),
+        )
+    }
+}
+
 fn to_tap_input(ev: ShortcutEvent) -> TapInput {
     match ev {
         ShortcutEvent::StartRecording { binding_id, mode } => TapInput::Press { binding_id, mode },
@@ -380,6 +448,9 @@ fn to_tap_input(ev: ShortcutEvent) -> TapInput {
         ShortcutEvent::Cancel => TapInput::Cancel,
     }
 }
+
+/// 処理エラーをオーバーレイに表示しておく時間。
+const OVERLAY_ERROR_DURATION: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn spawn_stop_and_process(
     pipeline: &Arc<Pipeline>,
@@ -421,8 +492,22 @@ fn spawn_stop_and_process(
                 tracing::info!("pipeline: done, no text to inject");
             }
             Err(e) => {
-                tracing::error!("pipeline error: {e}");
+                tracing::error!("pipeline error: {e:#}");
+                // 設定画面向けに詳細、オーバーレイ向けに短い要約を通知する
                 let _ = handle_task.emit("error", e.to_string());
+                let _ =
+                    handle_task.emit("overlay-error", coatype_lib::api::error::short_message(&e));
+                // オーバーレイを非表示設定にしていてもエラーは見せる
+                show_overlay_panel(&handle_task);
+                tokio::time::sleep(OVERLAY_ERROR_DURATION).await;
+                // 表示中に次の録音・処理が始まっていたら、そちらの UI を消さない
+                if !pipeline_task.is_latest_task_gen(gen) || pipeline_task.is_recording() {
+                    let mut cur = lock_or_recover(&pipeline_task.current_task);
+                    if cur.as_ref().map(|t| t.gen) == Some(gen) {
+                        *cur = None;
+                    }
+                    return;
+                }
             }
         }
         // タスク完了時に current_task を解放する。ただし自分が登録した世代の

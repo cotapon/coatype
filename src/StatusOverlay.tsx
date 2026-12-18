@@ -106,15 +106,44 @@ function Waveform({ active }: { active: boolean }) {
 
 export function StatusOverlay() {
   const [state, setState] = useState<RecordingState>("idle");
+  // 処理失敗時の短いメッセージ。recording-state が次に届くまで表示する
+  // (バックエンドが数秒後に idle を送ってオーバーレイを閉じる)。
+  const [error, setError] = useState<string | null>(null);
+  const [elapsed, setElapsed] = useState(0);
 
   useEffect(() => {
-    const promise = listen<RecordingState>("recording-state", (ev) => {
+    const p1 = listen<RecordingState>("recording-state", (ev) => {
+      setError(null);
       setState(ev.payload);
     });
+    const p2 = listen<string>("overlay-error", (ev) => {
+      setError(ev.payload);
+    });
     return () => {
-      promise.then((fn) => fn());
+      p1.then((fn) => fn());
+      p2.then((fn) => fn());
     };
   }, []);
+
+  // 処理中の経過秒数。STT の応答が遅いときに「止まっている」のか「待っている」のかを分かるようにする。
+  useEffect(() => {
+    if (state !== "processing" || error) return;
+    setElapsed(0);
+    const started = Date.now();
+    const t = window.setInterval(() => setElapsed(Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => window.clearInterval(t);
+  }, [state, error]);
+
+  if (error) {
+    return (
+      <div className="flex max-w-[212px] select-none items-center gap-2 rounded-[20px] bg-[rgba(120,20,20,0.9)] px-4 py-2 text-[13px] font-medium tracking-wide text-white backdrop-blur-md">
+        <span aria-hidden className="shrink-0">
+          ⚠
+        </span>
+        <span className="truncate">{error}</span>
+      </div>
+    );
+  }
 
   if (state === "idle") return null;
 
@@ -135,7 +164,7 @@ export function StatusOverlay() {
       {state === "processing" && (
         <>
           <Spinner size="sm" color="current" />
-          <span>処理中…</span>
+          <span>処理中…{elapsed >= 3 ? ` ${elapsed}秒` : ""}</span>
         </>
       )}
     </div>

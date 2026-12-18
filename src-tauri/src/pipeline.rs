@@ -1,3 +1,4 @@
+use crate::api::error::UserFacingError;
 use crate::api::whisper::WhisperClient;
 use crate::audio::recorder::{LevelCb, Recorder, STT_SAMPLE_RATE};
 use crate::config::settings::ProviderConfig;
@@ -60,6 +61,11 @@ impl Pipeline {
     /// current_task 用の世代番号を採番する。
     pub fn next_task_gen(&self) -> u64 {
         self.task_gen.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// `gen` が最後に採番された世代か (後から新しい処理タスクが始まっていないか)。
+    pub fn is_latest_task_gen(&self, gen: u64) -> bool {
+        self.task_gen.load(Ordering::Relaxed) == gen + 1
     }
 
     /// 録音中 (start 済みで stop/cancel 前) かどうか。
@@ -238,11 +244,9 @@ async fn run_stt_with_limit(
         }
     };
     match tokio::time::timeout(limit, call).await {
-        Ok(res) => Ok(res?),
-        Err(_) => anyhow::bail!(
-            "STT サーバーから {} 秒以内に応答がありませんでした。エンドポイント URL とサーバーの状態を確認してください",
-            limit.as_secs()
-        ),
+        Ok(Ok(text)) => Ok(text),
+        Ok(Err(e)) => Err(UserFacingError::from(&e).into()),
+        Err(_) => Err(UserFacingError::stt_timeout(limit.as_secs()).into()),
     }
 }
 
