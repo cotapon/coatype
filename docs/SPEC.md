@@ -1,6 +1,6 @@
 # CoAType 技術仕様書
 
-**Voice Typing for cotapon** — Powered by OpenAI-compatible Speech-to-Text
+**話すだけで、どのアプリにも文字入力** — Powered by OpenAI-compatible Speech-to-Text
 
 ---
 

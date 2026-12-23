@@ -14,7 +14,7 @@
 
 ## 動作確認
 
-- [ ] `npm test` が通る
+- [ ] CI と同じチェックが通る (`npm run typecheck` / `npm run lint` / `npm run format:check` / `cargo fmt --check` / `cargo clippy -- -D warnings` / `npm test`。コマンドは README の「開発」を参照)
 - [ ] `npm run tauri dev` で実際の動作を確認した
 - [ ] （UI 変更の場合）スクリーンショットを添付した
 
