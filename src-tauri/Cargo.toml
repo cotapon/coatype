@@ -1,7 +1,7 @@
 [package]
 name = "coatype"
 version = "1.2.2"
-description = "CoAType - Voice Typing for cotapon"
+description = "CoAType - Push-to-talk voice typing with your own Whisper-compatible STT"
 authors = ["cotapon"]
 license = "MIT"
 repository = "https://github.com/cotapon/coatype"
