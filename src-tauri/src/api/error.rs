@@ -41,6 +41,18 @@ impl UserFacingError {
         )
     }
 
+    /// 直前から STT サーバーが応答しておらず、今回も応答が無かった (再試行は省略)。
+    pub fn stt_still_unresponsive(secs: u64) -> Self {
+        Self::new(
+            "STT が応答しません",
+            format!(
+                "STT サーバーが直前から応答していないため、{secs} 秒で打ち切りました \
+                 (再試行は省略しました)。サーバーが混雑・停止している可能性があります。\
+                 しばらく待つか、設定画面の「録音テスト」で復旧を確認してください"
+            ),
+        )
+    }
+
     /// STT 呼び出しのタイムアウト (サーバーが応答しない)。
     pub fn stt_timeout(secs: u64) -> Self {
         Self::new(
