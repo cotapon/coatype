@@ -15,6 +15,7 @@ pub type LevelCb = Box<dyn FnMut(f32) + Send>;
 pub struct Recorder {
     samples: Arc<Mutex<Vec<i16>>>,
     sample_rate: u32,
+    channels: u16,
     stream: Option<cpal::Stream>,
 }
 
@@ -28,6 +29,7 @@ impl Recorder {
         Self {
             samples: Arc::new(Mutex::new(Vec::new())),
             sample_rate: 16000,
+            channels: 1,
             stream: None,
         }
     }
@@ -62,6 +64,7 @@ impl Recorder {
         let device = device.ok_or_else(|| anyhow::anyhow!("no input device"))?;
         let config = device.default_input_config()?;
         self.sample_rate = config.sample_rate().0;
+        self.channels = config.channels();
         tracing::info!(
             "recorder: device={:?}, format={:?}, channels={}, sample_rate={}",
             device.name().unwrap_or_else(|_| "?".into()),
@@ -121,6 +124,7 @@ impl Recorder {
         tracing::debug!("recorder: locking samples");
         let samples = lock_or_recover(&self.samples).clone();
         let rate = self.sample_rate;
+        let channels = self.channels;
         tracing::debug!(
             "recorder: {} samples collected, releasing stream on background thread",
             samples.len()
@@ -134,7 +138,7 @@ impl Recorder {
             let s = SendStream(stream);
             std::thread::spawn(move || drop(s));
         }
-        samples_to_wav(&samples, rate)
+        prepare_wav_for_stt(&samples, rate, channels)
     }
 }
 
@@ -205,6 +209,63 @@ pub fn resolve_device_name(available: &[String], requested: Option<&str>) -> Opt
     available.iter().find(|n| n.as_str() == requested).cloned()
 }
 
+/// STT へ送る音声のサンプルレート。Whisper は内部で 16kHz に変換するため、
+/// これを超えるレートで送ってもファイルサイズが増えるだけで品質は変わらない。
+/// 48kHz のまま送ると 5.76MB/分 に達し、数分の録音で API のファイルサイズ上限
+/// (OpenAI/Groq は 25MB) やタイムアウトに当たる。
+pub const STT_SAMPLE_RATE: u32 = 16000;
+
+/// インターリーブされたマルチチャンネルサンプルを、チャンネル平均でモノラル化する。
+/// cpal はデバイスのチャンネル数のまま届けるため、ステレオマイクだと
+/// サンプル数が2倍になり、モノラル前提の WAV 化で速度・尺が壊れる。
+pub fn downmix_to_mono(samples: &[i16], channels: u16) -> Vec<i16> {
+    if channels <= 1 {
+        return samples.to_vec();
+    }
+    let ch = channels as usize;
+    samples
+        .chunks(ch)
+        .map(|frame| {
+            let sum: i32 = frame.iter().map(|&s| s as i32).sum();
+            (sum / frame.len() as i32) as i16
+        })
+        .collect()
+}
+
+/// ボックスフィルタによるダウンサンプリング。各出力サンプルを対応する
+/// 入力区間の平均で作ることで、簡易ローパスを兼ねてエイリアシングを抑える。
+/// STT 用途 (音声帯域) には十分な品質。
+pub fn resample(samples: &[i16], from_rate: u32, to_rate: u32) -> Vec<i16> {
+    if from_rate == to_rate || samples.is_empty() {
+        return samples.to_vec();
+    }
+    let out_len = (samples.len() as u64 * to_rate as u64 / from_rate as u64) as usize;
+    let ratio = from_rate as f64 / to_rate as f64;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let start = (i as f64 * ratio) as usize;
+        let end = ((i + 1) as f64 * ratio) as usize;
+        let end = end.min(samples.len()).max(start + 1);
+        let sum: i64 = samples[start..end].iter().map(|&s| s as i64).sum();
+        out.push((sum / (end - start) as i64) as i16);
+    }
+    out
+}
+
+/// 録音サンプルを STT 送信用の WAV に変換する。
+/// モノラル化 → 16kHz へダウンサンプル (16kHz 以下はそのまま) → WAV 化。
+pub fn prepare_wav_for_stt(samples: &[i16], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let mono = downmix_to_mono(samples, channels);
+    if sample_rate > STT_SAMPLE_RATE {
+        samples_to_wav(
+            &resample(&mono, sample_rate, STT_SAMPLE_RATE),
+            STT_SAMPLE_RATE,
+        )
+    } else {
+        samples_to_wav(&mono, sample_rate)
+    }
+}
+
 pub fn samples_to_wav(samples: &[i16], sample_rate: u32) -> Vec<u8> {
     let spec = WavSpec {
         channels: 1,
@@ -226,6 +287,73 @@ pub fn samples_to_wav(samples: &[i16], sample_rate: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WAV ヘッダーからチャンネル数 (offset 22) とサンプルレート (offset 24) を読む
+    fn wav_header_format(wav: &[u8]) -> (u16, u32) {
+        let channels = u16::from_le_bytes([wav[22], wav[23]]);
+        let rate = u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]);
+        (channels, rate)
+    }
+
+    #[test]
+    fn downmix_to_mono_averages_stereo_pairs() {
+        let interleaved = vec![100i16, 200, -100, 100];
+        assert_eq!(downmix_to_mono(&interleaved, 2), vec![150, 0]);
+    }
+
+    #[test]
+    fn downmix_to_mono_is_identity_for_mono() {
+        let samples = vec![1i16, 2, 3];
+        assert_eq!(downmix_to_mono(&samples, 1), samples);
+    }
+
+    #[test]
+    fn resample_48k_to_16k_reduces_len_to_third() {
+        let samples = vec![0i16; 48000];
+        assert_eq!(resample(&samples, 48000, 16000).len(), 16000);
+    }
+
+    #[test]
+    fn resample_44100_to_16000_scales_len() {
+        let samples = vec![0i16; 44100];
+        assert_eq!(resample(&samples, 44100, 16000).len(), 16000);
+    }
+
+    #[test]
+    fn resample_preserves_constant_signal() {
+        let samples = vec![1000i16; 4800];
+        let out = resample(&samples, 48000, 16000);
+        assert!(out.iter().all(|&s| s == 1000), "定数信号は値が変わらない");
+    }
+
+    #[test]
+    fn resample_same_rate_is_identity() {
+        let samples = vec![1i16, 2, 3, 4];
+        assert_eq!(resample(&samples, 16000, 16000), samples);
+    }
+
+    #[test]
+    fn prepare_wav_for_stt_downsamples_48k_stereo_to_16k_mono() {
+        // 1秒分の 48kHz ステレオ (インターリーブで 96000 サンプル)
+        let samples = vec![0i16; 96000];
+        let wav = prepare_wav_for_stt(&samples, 48000, 2);
+        let (channels, rate) = wav_header_format(&wav);
+        assert_eq!(channels, 1);
+        assert_eq!(rate, STT_SAMPLE_RATE);
+        // データ部は 16000 サンプル × 2 bytes (元の 1/6)
+        assert_eq!(wav.len() - 44, 16000 * 2);
+    }
+
+    #[test]
+    fn prepare_wav_for_stt_keeps_low_sample_rate() {
+        // 16kHz 以下の入力はアップサンプルせずそのまま送る
+        let samples = vec![0i16; 8000];
+        let wav = prepare_wav_for_stt(&samples, 8000, 1);
+        let (channels, rate) = wav_header_format(&wav);
+        assert_eq!(channels, 1);
+        assert_eq!(rate, 8000);
+        assert_eq!(wav.len() - 44, 8000 * 2);
+    }
 
     #[test]
     fn samples_to_wav_writes_riff_header() {

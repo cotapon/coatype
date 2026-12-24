@@ -8,7 +8,7 @@ export interface ProviderConfig {
 }
 
 /** "unknown" は Rust 側 `#[serde(other)] Unknown` に対応する (将来のアクション種別が来ても壊れない)。 */
-export type ActionKind = "start_record" | "hands_free" | "cancel" | "unknown";
+export type ActionKind = "start_record" | "hands_free" | "cancel" | "paste_last" | "unknown";
 
 export interface KeyBinding {
   id: string;
@@ -25,6 +25,10 @@ export interface Settings {
   translate_model: string | null;
   stt: ProviderConfig;
   show_overlay: boolean;
+  /** 録音キーを素早く2回押すとキーを離しても録音を継続する (ハンズフリー確定)。 */
+  double_tap_hands_free: boolean;
+  /** 対応アプリではクリップボードを使わず直接入力する (非対応アプリは貼り付けにフォールバック)。 */
+  direct_insert: boolean;
   /** 選択中の入力デバイス名。null ならシステムのデフォルトマイクを使う。 */
   input_device?: string | null;
 }
@@ -56,6 +60,7 @@ export const ACTION_LABELS: Record<ActionKind, string> = {
   start_record: "録音",
   hands_free: "ハンズフリー",
   cancel: "キャンセル",
+  paste_last: "直前の結果を貼り付け",
   unknown: "不明",
 };
 
@@ -252,6 +257,9 @@ export function detectImeConflict(combo: string): boolean {
   if (parts.length < 2) return false;
   const hasShift = parts.some((p) => p === "leftshift" || p === "rightshift" || p === "shift");
   if (!hasShift) return false;
+  // ⌘ / Ctrl を含むコンボ (⌘⇧V / ⌃⌘V 等) は IME に文字入力として消費されない
+  const hasCmdOrCtrl = parts.some((p) => /(meta|cmd|control|ctrl)/.test(p));
+  if (hasCmdOrCtrl) return false;
   const last = parts[parts.length - 1];
   return (last.length === 1 && /[a-z]/.test(last)) || last === "space";
 }

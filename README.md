@@ -1,232 +1,119 @@
 # CoAType (コエタイプ)
 
-**Voice Typing for cotapon** — Powered by OpenAI-compatible Speech-to-Text
+**話すだけで、どのアプリにも文字入力。** 文字起こしには、自分で選んだ Whisper 互換の STT を使います。
 
 [![GitHub release](https://img.shields.io/github/v/release/cotapon/coatype?label=最新版&color=brightgreen)](https://github.com/cotapon/coatype/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey)
+
+[English](README.en.md) | 日本語
 
 **[→ 最新版をダウンロード (macOS / Windows)](https://github.com/cotapon/coatype/releases/latest)**
 
-音声を録音してOpenAI互換の音声文字起こしAPIでテキスト化し、アクティブなアプリケーションに直接テキストを入力するデスクトップアプリです（macOS / Windows 対応）。
+キーを押しながら話すと、OpenAI 互換の音声文字起こし API でテキストにして、いま使っているアプリのカーソル位置に入力するデスクトップアプリです。メニューバー（Windows はタスクトレイ）に常駐します。
+
+![録音中・ハンズフリー・文字起こし中・エラー表示のオーバーレイ](docs/assets/screenshots/overlay.png)
 
 > **サポート方針**: CoAType は個人がメンテナンスしているプロジェクトです。対応はベストエフォートで行っており、すべての Issue・機能要望に対応できるとは限りません。貢献方法は [CONTRIBUTING.md](CONTRIBUTING.md) を参照してください。
 
 ---
 
+## 特長
+
+- **STT を自分で選べる** — OpenAI・Groq・Azure OpenAI のほか、自分で立てた Whisper サーバー (whisper.cpp / faster-whisper など) も使えます。音声は設定したエンドポイントにだけ送られます
+- **サブスクリプション不要** — アプリは無料・オープンソース (MIT)。費用は使う STT の料金だけです
+- **どのアプリでも使える** — エディタ、ブラウザ、チャット、ターミナルなど、文字を入力できる場所ならどこでも
+
 ## 機能
 
-- **Push-to-Talk / Toggle** — ショートカットキー長押しまたはトグルで録音
-- **OpenAI互換 STT 対応** — OpenAI Whisper・Groq・ローカル Whisper サーバーなど、OpenAI互換の `/v1/audio/transcriptions` エンドポイントを持つ任意のサービスを利用可能
-- **英語翻訳モード** — `/v1/audio/translations` エンドポイントで日本語→英語翻訳
-- **カスタム辞書** — CSV / Dragon TXT 形式で固定文字列置換ルールを管理
-- **テキスト挿入** — クリップボード経由（Cmd+V）で日本語・絵文字含む全文字に対応
-- **文字起こし履歴** — SQLiteに保存、設定画面で確認・削除
-- **macOS Keychain** — APIキーを安全に保管
+- **押している間だけ録音 (Push-to-Talk)** — 録音キーを押しながら話し、離すと文字起こしして入力
+- **ハンズフリー** — 録音キーを素早く 2 回押すと、キーを離しても録音を続けます。もう一度押すと停止。オーバーレイの ✕ で取り消し
+- **クリップボードを汚さない入力 (macOS)** — 対応アプリではアクセシビリティ API で直接入力し、クリップボードの中身を変えません。非対応アプリは貼り付けで入力し、元のクリップボードを復元します
+- **直前の結果を貼り付け** — 最後の文字起こし結果をもう一度入力 (macOS の既定キーは `⌃⌘V`。Windows は設定画面で割り当て)
+- **分かりやすいエラー表示** — STT が応答しない・認証に失敗したなどの原因をオーバーレイに表示。応答がないときは 1 回だけ自動で再試行
+- **カスタム辞書** — よく誤変換される語を置き換え (CSV / Dragon TXT 形式のインポート・エクスポート対応)
+- **文字起こし履歴** — ローカルに保存し、設定画面から確認・コピー・削除
+- **英語翻訳モード** — `/v1/audio/translations` で話した内容を英語にして入力
+- **自動アップデート** — 新しいバージョンを起動時に確認
+
+| 一般設定 | 履歴 |
+|---|---|
+| ![一般設定](docs/assets/screenshots/settings-general.png) | ![履歴](docs/assets/screenshots/settings-history.png) |
 
 ---
+
+## 動作環境
+
+| OS | 対応 |
+|---|---|
+| macOS | 13 (Ventura) 以降、**Apple Silicon** (M1 以降) |
+| Windows | 10 / 11 (x64) |
+
+Intel Mac 向けのビルドは配布していません (ソースからビルドすれば動く可能性があります)。
+
+## インストール
+
+### macOS
+
+1. [Releases](https://github.com/cotapon/coatype/releases/latest) から `CoAType_x.y.z_aarch64.dmg` をダウンロード
+2. DMG を開き、`CoAType.app` を「アプリケーション」フォルダにドラッグ
+3. CoAType を起動 (Apple の公証済みなので、そのまま開けます)
+4. 下の「[必要な権限](#必要な権限-macos)」を許可
+
+### Windows
+
+1. [Releases](https://github.com/cotapon/coatype/releases/latest) から `CoAType_x.y.z_x64-setup.exe` をダウンロードして実行
+2. Windows 版はコード署名をしていないため、**「Windows によって PC が保護されました」(SmartScreen) と表示されることがあります**。「詳細情報」→「実行」で続行してください
 
 ## 必要な権限 (macOS)
 
-### 1. マイク
+| 権限 | 用途 | 設定場所 |
+|---|---|---|
+| マイク | 録音 | 初回の録音時に確認ダイアログが出ます |
+| アクセシビリティ | ショートカットキーの監視と文字入力 | システム設定 → プライバシーとセキュリティ → アクセシビリティ → CoAType をオン |
 
-アプリ起動後、macOS がマイクアクセス許可ダイアログを表示します。許可してください。
+アクセシビリティを許可すると、アプリを再起動しなくても数秒でショートカットが使えるようになります。
 
-手動で確認: **システム設定 → プライバシーとセキュリティ → マイク → CoAType**
+> アップデート後などにショートカットが効かなくなった場合は、アクセシビリティの一覧から CoAType を「−」で削除し、「+」で追加し直してください。
 
-### 2. アクセシビリティ (グローバルショートカット用)
+## 初期設定
 
-rdev によるグローバルキー監視にはアクセシビリティ権限が必要です。
+メニューバー (Windows はタスクトレイ) の CoAType アイコン → **Settings…** を開きます。
 
-**手順:**
+1. **モデル設定** — STT のエンドポイント URL・モデル名・認証方式を入力
+2. **API キー** — STT の API キーを保存 (macOS はキーチェーン、Windows は資格情報マネージャーに保存されます)
+3. **一般設定** — 「録音テスト」で、話した内容が文字起こしされるか確認
 
-1. **システム設定 → プライバシーとセキュリティ → アクセシビリティ** を開く
-2. 左下の `+` ボタンをクリックして `CoAType.app` を追加
-3. チェックをオンにする
+### STT の設定例
 
-> 権限なしでも起動しますが、ショートカットキーが反応しません。
-
----
-
-## セットアップ
-
-### 前提条件
-
-- macOS 13.0 (Ventura) 以降
-- [Node.js](https://nodejs.org/) 18+
-- [Rust](https://rustup.rs/) (stable)
-- [Tauri CLI v2](https://tauri.app/)
-
-```bash
-npm install -g @tauri-apps/cli
-```
-
-### インストール
-
-```bash
-git clone https://github.com/cotapon/coatype
-cd coatype
-npm install
-```
-
-### APIキーの設定
-
-**方法1: 環境変数 (開発時推奨)**
-
-```bash
-export COATYPE_API_KEY=your-api-key-here
-```
-
-**方法2: 設定画面から保存 (Keychain)**
-
-アプリ起動後、メニューバーアイコン → Settings → **API Key** タブでキーを入力して保存。
-
----
-
-## 開発
-
-```bash
-# Tauri 開発サーバー起動 (Rust + Vite のホットリロード)
-npm run tauri dev
-```
-
-初回はRustのコンパイルに5〜10分かかります。
-
-### テスト
-
-```bash
-# プロジェクトルートから実行
-npm test
-```
-
-テストはすべて [mockito](https://github.com/lipanski/mockito) を使った HTTP モックテストです。実際の API は叩きません。
-
-### デバッグ
-
-#### Rust ログ出力
-
-```bash
-RUST_LOG=debug npm run tauri dev
-```
-
-`tracing` クレートのログがターミナルに出力されます。キーイベント受信・録音開始/終了・STT レスポンスなどが確認できます。
-
-特定クレートのみに絞りたい場合:
-
-```bash
-RUST_LOG=coatype=debug,warn npm run tauri dev
-```
-
-#### ショートカットのデバッグ
-
-Settings → **General** ペインの上部カードに現在の状態が表示されます。
-
-- **Listening Ready** (緑) — リスナーが起動しキーを監視中
-- **起動中…** (グレー) — リスナーの初期化中
-- **リスナー停止** (赤) — アクセシビリティ権限がないか、リスナーの起動に失敗
-
-ショートカットが反応しない場合は `RUST_LOG=debug` でキーイベントがアプリに届いているか確認してください。
-
-#### APIキー / Keychain のデバッグ
-
-```bash
-# Keychain に保存されたキーを確認
-security find-generic-password -s "jp.co.cotapon.coatype" -w
-```
-
-`COATYPE_API_KEY` 環境変数が設定されている場合は Keychain より優先されます。
-
-#### フロントエンド (React) のデバッグ
-
-`npm run tauri dev` 実行中に DevTools を開けます:
-
-- macOS: `Cmd + Option + I`
-- または Settings 画面上で右クリック → 「検証」
-
----
-
-## 配布
-
-### リリースビルド
-
-GitHub Actions の `release.yml` が自動的にリリースビルドを作成します。
-タグをプッシュするとワークフローが起動し、GitHub Releases に DMG が公開されます。
-
-```bash
-git tag v1.x.x
-git push origin v1.x.x
-```
-
-自動アップデート機能 (Tauri Updater) が有効なため、既存ユーザーには自動的に更新が通知されます。
-
-### インストール手順 (受け取り手向け)
-
-1. DMG をダウンロードしてダブルクリック → `CoAType.app` を `/Applications` にドラッグ
-2. **初回起動**: Gatekeeper の警告が出るため、`/Applications/CoAType.app` を **右クリック → 開く** → ダイアログの「開く」をクリック
-   - または: 一度ダブルクリック → 警告 → システム設定 → プライバシーとセキュリティ → 下部の「開く」
-3. **アクセシビリティ権限を付与**: システム設定 → プライバシーとセキュリティ → アクセシビリティ → CoAType をオンに
-4. API キーを設定: メニューバーアイコン → Settings → **API Key** タブ
-5. ショートカットで録音 → 文字起こし → 挿入 を確認
-
-> **注意**: 本アプリは ad-hoc 署名 (Apple Developer ID なし) のため初回起動時に警告が出ます。これは仕様です。  
-> 警告を消したい場合: `xattr -dr com.apple.quarantine /Applications/CoAType.app` をターミナルで実行してください。
-
-### 自動アップデート
-
-Tauri Updater プラグインで実装済みです。起動時および設定画面を開いた際に自動チェックし、新バージョンがあれば確認ダイアログを表示 → ダウンロード → インストール → 再起動します。  
-配信元は GitHub Releases の `latest.json` で、minisign 署名鍵で検証されます。
-
-### 署名・公証
-
-`release.yml` は Apple Developer ID 証明書による署名と Notarization に対応済みです。  
-GitHub Secrets (`APPLE_CERTIFICATE` / `APPLE_CERTIFICATE_PASSWORD` / `APPLE_SIGNING_IDENTITY` / `APPLE_ID` / `APPLE_PASSWORD` / `APPLE_TEAM_ID`) を登録すれば、タグプッシュ時のリリースビルドで自動的に署名・公証が有効になります。
-
-**現状は証明書未登録のため ad-hoc 署名**で配布しています。そのため上記インストール手順のとおり初回起動時に Gatekeeper の警告が出ます。
-
----
-
-## 設定
-
-メニューバーアイコン → Settings で設定画面を開きます。
-
-| 設定 | 説明 |
-|---|---|
-| Language | 文字起こし言語コード (例: `ja`, `en`) |
-| Keybindings | 録音開始 / ハンズフリー開始 / キャンセル の各アクションにキーを割り当て |
-| Translate to English | 文字起こし結果を英語に翻訳 (`/v1/audio/translations` を使用) |
-| Show Overlay | 録音・処理中にオーバーレイインジケーターを画面下部に表示 |
-| API Base URL | STT エンドポイントのベース URL (OpenAI 互換) |
-| Model | 使用する STT モデル名 (例: `whisper-1`, `whisper-large-v3`) |
-| Auth | 認証方式。`Bearer トークン`(OpenAI / Groq 等) / `カスタムヘッダー`(Azure 等) / `認証なし`(ローカルサーバー) |
-
-### STT エンドポイント設定例
-
-| サービス | API Base URL | Model | Auth |
+| サービス | エンドポイント URL | モデル | 認証方式 |
 |---|---|---|---|
-| OpenAI | `https://api.openai.com` | `whisper-1` | Bearer |
-| Groq | `https://api.groq.com/openai` | `whisper-large-v3-turbo` | Bearer |
-| ローカル (whisper.cpp / faster-whisper 等) | `http://localhost:8080` | サーバー依存 | 認証なし |
-| Azure OpenAI | `https://<resource>.openai.azure.com/openai/deployments/<deploy>` | (デプロイに含む) | カスタムヘッダー (`api-key`) |
+| OpenAI | `https://api.openai.com` | `whisper-1` | Bearer トークン |
+| Groq | `https://api.groq.com/openai` | `whisper-large-v3-turbo` | Bearer トークン |
+| ローカル (whisper.cpp / faster-whisper など) | `http://localhost:8080` | サーバーによる | 認証なし |
+| Azure OpenAI | `https://<resource>.openai.azure.com/openai/deployments/<deploy>` | (デプロイに含まれる) | カスタムヘッダー (`api-key`) |
 
----
+OpenAI 互換の `/v1/audio/transcriptions` を持つサービスなら使えます。URL の末尾に `/v1` は付けないでください。
 
-## 既知の制約 (macOS 26 / Darwin 25.4+)
+## 使い方
 
-### 使用できないショートカットキー
+| 操作 | 既定のキー (macOS) | 既定のキー (Windows) |
+|---|---|---|
+| 押している間だけ録音 | 右 Option (`⌥`) | 右 Ctrl |
+| ハンズフリー開始 / 停止 | 録音キーを素早く 2 回 | 録音キーを素早く 2 回 |
+| 録音の取り消し (ハンズフリー中) | オーバーレイの ✕ | オーバーレイの ✕ |
+| 直前の結果を貼り付け | `⌃⌘V` | (未割り当て) |
 
-macOS 26 (Sequoia 以降) から CGEventTap の動作が変わり、**Session レベルのタップでしか通常キーイベントを受信できなくなりました**。
-その結果、以下の組み合わせは動作しません:
+キーは **一般設定 → キーバインド** で変更・追加できます。「キャンセル」や「ハンズフリー開始」に専用キーを割り当てることもできます。
 
-| 組み合わせ | 理由 |
-|---|---|
-| `Shift + Space` など文字キーを含むコンボ | 日本語 IME が Session レベルより先に消費する |
-| HID レベルのタップ (rdev デフォルト) | macOS 26 でキーボードイベントが配信されない |
+> **ショートカットに使えないキー (macOS)**: `Shift + Space` のように文字キーを含む組み合わせは、日本語入力 (IME) が先に受け取ってしまうため使えません。Option / Control / Command の単独キーや、`⌃⌘V` のように ⌘ / Ctrl を含む組み合わせを使ってください。
 
-**動作するキー**: Right Option (`⌥`), Left Option, Right Control, Left Control, F5〜F8
+## プライバシー
 
-### テキスト挿入の制約
-
-クリップボード経由 (`Cmd+V`) でテキストを挿入するため:
-- 元のクリップボード内容が上書きされます (挿入後に復元)
-- ペーストを受け付けないアプリ (一部ターミナル等) では動作しません
+- 音声は、設定した STT エンドポイントにだけ送信されます。CoAType の開発者や第三者のサーバーには送りません
+- 文字起こし履歴と設定は、この PC の中にだけ保存されます (履歴は設定画面から全件削除できます)
+- API キーは OS の資格情報ストア (macOS キーチェーン / Windows 資格情報マネージャー) に保存します。環境変数 `COATYPE_API_KEY` でも指定できます
+- アップデートの確認のため、起動時に GitHub Releases にアクセスします
 
 ---
 
@@ -234,54 +121,72 @@ macOS 26 (Sequoia 以降) から CGEventTap の動作が変わり、**Session �
 
 ### ショートカットが反応しない
 
-1. アクセシビリティ権限を確認: [手順](#2-アクセシビリティ-グローバルショートカット用)
-2. Settings → General 上部カードのリスナー状態が **Listening Ready** (緑) になっているか確認
-3. macOS 26 の場合、`Shift+Space` などの文字キーコンボは使用できません。**Right Option** を推奨
+1. アクセシビリティの許可を確認 ([必要な権限](#必要な権限-macos))
+2. 設定画面の **一般設定** 上部が「**Listening Ready**」(緑) になっているか確認
+3. 他の音声入力アプリと同じキーを使っていないか確認
 
-### APIキーを保存したのに 401 エラーになる
+### 「STT が応答しません」「API キーが無効です」などと表示される
 
-Keychain に保存後、アプリを再起動せずにすぐ使えます (in-memory キャッシュが自動更新されます)。
-それでも 401 の場合:
-- Settings → API Key でキーを再入力して保存
-- `COATYPE_API_KEY` 環境変数が設定されている場合はそちらが優先されます
+オーバーレイには短い要約が出ます。設定画面の「録音テスト」を使うと、詳しい原因と確認すべき設定が表示されます。
 
-### マイクが使えない
+- **STT が応答しません** — エンドポイント URL・ネットワーク・サーバーの状態を確認
+- **API キーが無効です** — API キーと認証方式を確認
+- **URL が見つかりません** — エンドポイント URL を確認 (末尾の `/v1` は不要)
 
-→ システム設定 → プライバシーとセキュリティ → マイク で CoAType を許可
+### 文字が入力されない
 
-### テキストが入力されない
+入力先のアプリにフォーカスがあるか確認してください。それでも入らない場合は、**履歴** から結果をコピーできます。
 
-→ クリップボード経由 (Cmd+V) を使用しています。入力先のアプリがペーストを受け付けることを確認してください
+### ログの場所
 
-### Dock / Cmd+Tab のアイコンが更新されない
+不具合を報告していただく際は、ログを添えてもらえると原因を調べやすくなります。
 
-macOS の Dock と Cmd+Tab は、ビルドされたアプリ bundle 内の `Contents/Resources/icon.icns` を表示します。
-このリポジトリでは元ファイルは `src-tauri/icons/icon.icns` です。
+- macOS: `~/Library/Logs/jp.co.cotapon.coatype/coatype.log`
+- Windows: `%LOCALAPPDATA%\jp.co.cotapon.coatype\logs\coatype.log`
 
-Tauri dev では、アイコンだけを変更しても Cargo が既存の `target/debug/coatype` を再利用し、古いアイコンが表示され続けることがあります。
-その場合は、古い dev プロセスを止めてから CoAType のビルド成果物を消し、再起動してください。
+---
 
-```bash
-# Vite dev server が残っている場合だけ実行
-lsof -ti tcp:1420 | xargs kill
+## 開発
 
-# CoAType の Rust/Tauri ビルド成果物を削除して、次回起動時に再ビルドさせる
-cargo clean -p coatype --manifest-path src-tauri/Cargo.toml
+### 必要なもの
 
-# 開発アプリを再起動
-npm run dev:tauri
-```
-
-`cargo clean` は macOS の Dock/IconServices キャッシュを直接削除するコマンドではありません。
-再ビルド後も表示が古い場合は、Dock を再起動して表示キャッシュを読み直してください。
+- [Node.js](https://nodejs.org/) 20 以降
+- [Rust](https://rustup.rs/) (stable)
+- macOS: Xcode Command Line Tools / Windows: [Tauri の前提条件](https://tauri.app/start/prerequisites/)
 
 ```bash
-killall Dock
+git clone https://github.com/cotapon/coatype
+cd coatype
+npm install
+npm run tauri dev   # Rust + Vite のホットリロード
 ```
 
-### API エラー
+初回は Rust のコンパイルに 5〜10 分かかります。
 
-→ `COATYPE_API_KEY` または Keychain のキーが正しいか確認。設定した API エンドポイントに到達できるネットワーク環境か確認。
+### チェック (CI と同じ)
+
+```bash
+npm run typecheck && npm run lint && npm run format:check
+cargo fmt --check --manifest-path src-tauri/Cargo.toml
+cargo clippy --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
+npm test            # cargo test (HTTP はモック。実際の API は呼びません)
+```
+
+### デバッグ
+
+- 詳細ログ: `RUST_LOG=debug npm run tauri dev`
+- フロントエンドの DevTools: `npm run tauri dev` 中に `Cmd + Option + I`
+- キーチェーンに保存された API キーの確認: `security find-generic-password -s "jp.co.cotapon.coatype" -w`
+- 開発時、ターミナルから起動したアプリにはアクセシビリティの許可が付かないことがあります。その場合はターミナルアプリ自体をアクセシビリティに追加してください
+
+### 構成
+
+アーキテクチャと macOS 固有の注意点は [CLAUDE.md](CLAUDE.md)、仕様は [docs/SPEC.md](docs/SPEC.md) にまとめています。
+キー監視には [rdev](https://github.com/Narsil/rdev) を改変して同梱しています (変更点は [src-tauri/vendor/rdev/COATYPE_CHANGES.md](src-tauri/vendor/rdev/COATYPE_CHANGES.md))。
+
+### リリース
+
+`v*` タグを push すると、GitHub Actions の `release.yml` が macOS (署名・公証済み) と Windows のビルドを作成し、GitHub Releases に公開します。自動アップデート用の `latest.json` も同時に公開されます。
 
 ---
 

@@ -1,5 +1,7 @@
 # Contributing to CoAType
 
+> Issues and pull requests in English are welcome too.
+
 CoAType に関心を持っていただきありがとうございます。
 このドキュメントは、Issue 報告・Pull Request の出し方をまとめたものです。
 
@@ -12,7 +14,7 @@ CoAType に関心を持っていただきありがとうございます。
 ## Issue を立てる前に
 
 - 既存の [Issues](https://github.com/cotapon/coatype/issues) に同じ報告がないか検索してください。
-- バグ報告には **macOS のバージョン**、**再現手順**、**期待した動作と実際の動作** を含めてください。
+- バグ報告には **OS とバージョン**、**再現手順**、**期待した動作と実際の動作**、可能なら **ログ** (場所は README の「ログの場所」) を含めてください。
 - 質問・アイデア相談は Issue ではなく [Discussions](https://github.com/cotapon/coatype/discussions) を使ってください（有効な場合）。
 
 セキュリティに関わる問題は **公開 Issue を立てず**、[SECURITY.md](SECURITY.md) の手順に従って報告してください。
@@ -21,7 +23,7 @@ CoAType に関心を持っていただきありがとうございます。
 
 ## 開発環境のセットアップ
 
-詳細は [README.md](README.md) の「セットアップ」を参照してください。要点のみ:
+詳細は [README.md](README.md) の「開発」を参照してください。要点のみ:
 
 ```bash
 git clone https://github.com/cotapon/coatype
@@ -35,15 +37,20 @@ npm run tauri dev   # 開発サーバー (Rust + Vite ホットリロード)
 ### テスト
 
 ```bash
+npm run typecheck && npm run lint && npm run format:check
+cargo fmt --check --manifest-path src-tauri/Cargo.toml
+cargo clippy --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
 npm test            # cargo test --manifest-path src-tauri/Cargo.toml
 ```
+
+CI (`build.yml`) は上記すべてを実行します。
 
 ---
 
 ## Pull Request の出し方
 
 1. リポジトリを **fork** し、作業用ブランチを切る（例: `fix/overlay-height`, `feat/xxx`）。
-2. 変更を加え、**テストが通る**ことを確認する（`npm test`）。
+2. 変更を加え、上記のチェックがすべて通ることを確認する。
 3. コミットメッセージは [Conventional Commits](https://www.conventionalcommits.org/) に従う:
    - `fix(scope): ...` バグ修正
    - `feat(scope): ...` 機能追加

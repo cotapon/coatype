@@ -3,15 +3,16 @@
 use coatype_lib::api::whisper::WhisperClient;
 use coatype_lib::audio::recorder::Recorder;
 use coatype_lib::commands::{
-    bindings_to_registered, ActiveShortcut, DictPath, ListenerBindings, ListenerPaused,
-    ListenerState, MicTest, SettingsPath, ShowOverlay,
+    bindings_to_registered, ActiveShortcut, DictPath, DoubleTapHandsFree, ListenerBindings,
+    ListenerPaused, ListenerState, MicTest, SettingsPath, ShowOverlay,
 };
 use coatype_lib::config::settings::Settings;
 use coatype_lib::dictionary::replace::Dictionary;
 use coatype_lib::history::store::HistoryStore;
 use coatype_lib::pipeline::{CurrentTask, Pipeline};
 use coatype_lib::secrets::keychain::{self, ACCOUNT_COMMON};
-use coatype_lib::shortcut::listener::{self, RecordMode, ShortcutEvent};
+use coatype_lib::shortcut::listener::{self, ShortcutEvent};
+use coatype_lib::shortcut::state::{Config as TapConfig, Effect, Input as TapInput, TapMachine};
 use coatype_lib::util::lock_or_recover;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,7 +22,7 @@ use tauri::{Emitter, Manager};
 
 fn main() {
     dotenvy::dotenv().ok();
-    tracing_subscriber::fmt::init();
+    init_logging();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -71,6 +72,13 @@ fn main() {
                 settings.translate_mode,
                 settings.input_device.clone(),
             ));
+            {
+                // STT 再試行を UI (オーバーレイ・設定画面の録音テスト) に知らせる
+                let handle = app.handle().clone();
+                pipeline.set_on_stt_retry(Arc::new(move || {
+                    let _ = handle.emit("stt-retry", ());
+                }));
+            }
 
             let active_shortcut_state = Arc::new(Mutex::new(ActiveShortcut {
                 status: "starting".to_string(),
@@ -88,6 +96,10 @@ fn main() {
 
             let show_overlay_arc = Arc::new(AtomicBool::new(settings.show_overlay));
             app.manage(ShowOverlay(show_overlay_arc.clone()));
+
+            let double_tap_hands_free_arc = Arc::new(AtomicBool::new(settings.double_tap_hands_free));
+            app.manage(DoubleTapHandsFree(double_tap_hands_free_arc.clone()));
+            coatype_lib::injector::set_direct_insert(settings.direct_insert);
 
             app.manage(MicTest(Mutex::new(Recorder::new())));
 
@@ -142,6 +154,7 @@ fn main() {
             // tokio 非同期チャンネルを使うことで recv().await が tokio スケジューラに
             // 制御を返し、spawn したタスクが同じスレッドで実行できるようになる。
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ShortcutEvent>();
+            app.manage(coatype_lib::commands::ShortcutSender(tx.clone()));
             listener::start(
                 bindings_arc,
                 paused_arc,
@@ -156,39 +169,47 @@ fn main() {
             let prev_pid = prev_app_pid.clone();
 
             let show_overlay_for_task = show_overlay_arc.clone();
+            let double_tap_for_task = double_tap_hands_free_arc.clone();
             tauri::async_runtime::spawn(async move {
-                // HandsFree バインドのトグル状態を main ループで管理
-                let mut is_recording = false;
+                // PTT ダブルタップ → ハンズフリー確定 の状態機械。
+                // HandsFree バインド (別キー・トグル型) もこの機械が一元管理する。
+                let mut machine = TapMachine::new();
 
                 loop {
-                    let Some(ev) = rx.recv().await else { break };
-                    match ev {
-                        ShortcutEvent::StartRecording { ref mode, .. } => {
-                            tracing::info!(
-                                "shortcut: StartRecording mode={:?} is_recording={}",
-                                mode,
-                                is_recording
-                            );
-                            let should_start = match mode {
-                                RecordMode::PushToTalk => true,
-                                RecordMode::HandsFree => {
-                                    if is_recording {
-                                        // トグルオフ: 処理を開始
-                                        is_recording = false;
-                                        spawn_stop_and_process(
-                                            &pipeline_clone,
-                                            &handle,
-                                            lock_or_recover(&prev_pid).take(),
-                                            show_overlay_for_task.load(Ordering::Relaxed),
-                                        );
-                                        false
-                                    } else {
-                                        true
-                                    }
-                                }
-                            };
+                    let cfg = TapConfig {
+                        double_tap_enabled: double_tap_for_task.load(Ordering::Relaxed),
+                        ..TapConfig::default()
+                    };
 
-                            if should_start {
+                    // ダブルタップ猶予切れ / 録音上限時間 のタイマーを待ちつつキー入力を受ける
+                    let incoming = match machine.next_timer(cfg) {
+                        Some((deadline, timer_input)) => tokio::select! {
+                            ev = rx.recv() => match ev {
+                                Some(e) => Ok(e),
+                                None => break,
+                            },
+                            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                                Err(timer_input)
+                            }
+                        },
+                        None => match rx.recv().await {
+                            Some(e) => Ok(e),
+                            None => break,
+                        },
+                    };
+                    let input = match incoming {
+                        Err(timer_input) => timer_input,
+                        // 録音の状態機械とは独立に処理する (録音中に押しても録音は続く)
+                        Ok(ShortcutEvent::PasteLast) => {
+                            paste_last(&pipeline_clone, &handle);
+                            continue;
+                        }
+                        Ok(e) => to_tap_input(e),
+                    };
+
+                    for effect in machine.handle(input, std::time::Instant::now(), cfg) {
+                        match effect {
+                            Effect::StartRecording => {
                                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                                 {
                                     *lock_or_recover(&prev_pid) =
@@ -211,7 +232,6 @@ fn main() {
                                 });
                                 match pipeline_clone.start(Some(on_level)) {
                                     Ok(()) => {
-                                        is_recording = true;
                                         let _ = handle.emit("recording-state", "started");
                                         if show_overlay_for_task.load(Ordering::Relaxed) {
                                             show_overlay_panel(&handle);
@@ -220,25 +240,32 @@ fn main() {
                                     Err(e) => {
                                         tracing::error!("record start error: {e}");
                                         let _ = handle.emit("error", format!("録音開始失敗: {e}"));
+                                        // pipeline が実際には録音を開始していないため、機械を
+                                        // Idle に戻して以後の Release/GraceTimeout の誤発火を防ぐ。
+                                        machine.reset();
+                                        // 後続の EmitHandsFree 等で録音していない状態を
+                                        // UI に通知しないよう、残りの effect は捨てる。
+                                        break;
                                     }
                                 }
                             }
-                        }
-                        ShortcutEvent::StopRecording { .. } => {
-                            is_recording = false;
-                            spawn_stop_and_process(
-                                &pipeline_clone,
-                                &handle,
-                                lock_or_recover(&prev_pid).take(),
-                                show_overlay_for_task.load(Ordering::Relaxed),
-                            );
-                        }
-                        ShortcutEvent::Cancel => {
-                            is_recording = false;
-                            pipeline_clone.cancel();
-                            let _ = handle.emit("recording-state", "idle");
-                            if let Some(w) = handle.get_webview_window("overlay") {
-                                let _ = w.hide();
+                            Effect::StopAndProcess => {
+                                spawn_stop_and_process(
+                                    &pipeline_clone,
+                                    &handle,
+                                    lock_or_recover(&prev_pid).take(),
+                                    show_overlay_for_task.load(Ordering::Relaxed),
+                                );
+                            }
+                            Effect::CancelRecording => {
+                                pipeline_clone.cancel();
+                                let _ = handle.emit("recording-state", "idle");
+                                if let Some(w) = handle.get_webview_window("overlay") {
+                                    let _ = w.hide();
+                                }
+                            }
+                            Effect::EmitHandsFree => {
+                                let _ = handle.emit("recording-state", "hands_free");
                             }
                         }
                     }
@@ -251,6 +278,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            coatype_lib::commands::cancel_recording,
             coatype_lib::commands::get_settings,
             coatype_lib::commands::save_settings,
             coatype_lib::commands::get_dictionary,
@@ -364,6 +392,135 @@ fn show_overlay_panel(handle: &tauri::AppHandle) {
     });
 }
 
+/// ログを標準出力とログファイルの両方に出す。
+///
+/// 配布版の .app は標準出力が見えないため、「処理中のまま止まった」等の不具合を
+/// 後から調べられるようファイルにも残す。起動時に 2MB を超えていたら 1 世代だけ退避する。
+/// 保存先: macOS は ~/Library/Logs/jp.co.cotapon.coatype/coatype.log
+///         Windows は %LOCALAPPDATA%\jp.co.cotapon.coatype\logs\coatype.log
+fn init_logging() {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let stdout_layer = tracing_subscriber::fmt::layer();
+    let file_layer = log_file_path().and_then(|path| {
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 2 * 1024 * 1024 {
+            let _ = std::fs::rename(&path, path.with_extension("log.1"));
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok()?;
+        Some(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(Mutex::new(file)),
+        )
+    });
+    let _ = tracing_subscriber::registry()
+        .with(tracing_subscriber::filter::LevelFilter::INFO)
+        .with(stdout_layer)
+        .with(file_layer)
+        .try_init();
+}
+
+fn log_file_path() -> Option<std::path::PathBuf> {
+    const ID: &str = "jp.co.cotapon.coatype";
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")?;
+        Some(
+            std::path::PathBuf::from(home)
+                .join("Library/Logs")
+                .join(ID)
+                .join("coatype.log"),
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")?;
+        Some(
+            std::path::PathBuf::from(base)
+                .join(ID)
+                .join("logs")
+                .join("coatype.log"),
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let home = std::env::var_os("HOME")?;
+        Some(
+            std::path::PathBuf::from(home)
+                .join(".local/state")
+                .join(ID)
+                .join("coatype.log"),
+        )
+    }
+}
+
+fn to_tap_input(ev: ShortcutEvent) -> TapInput {
+    match ev {
+        ShortcutEvent::StartRecording { binding_id, mode } => TapInput::Press { binding_id, mode },
+        ShortcutEvent::StopRecording { binding_id } => TapInput::Release { binding_id },
+        ShortcutEvent::Cancel => TapInput::Cancel,
+        // main ループで先に処理するためここには来ない
+        ShortcutEvent::PasteLast => TapInput::Cancel,
+    }
+}
+
+/// 「直前の結果を貼り付け」: 履歴の最新の文字起こし結果を、今フォーカスしている場所に入力する。
+fn paste_last(pipeline: &Arc<Pipeline>, handle: &tauri::AppHandle) {
+    let text = match pipeline.history.list(1) {
+        Ok(items) => items.into_iter().next().map(|i| i.text),
+        Err(e) => {
+            tracing::error!("paste_last: failed to read history: {e}");
+            None
+        }
+    };
+    let Some(text) = text.filter(|t| !t.is_empty()) else {
+        tracing::info!("paste_last: no history");
+        show_overlay_message(pipeline, handle, "履歴がありません");
+        return;
+    };
+    tracing::info!(
+        "paste_last: inserting last transcription ({} chars)",
+        text.len()
+    );
+    let _ = handle.run_on_main_thread(move || {
+        if let Err(e) = coatype_lib::injector::insert(&text) {
+            tracing::error!("paste_last: inject error: {e}");
+        }
+    });
+}
+
+/// 録音していないときに、オーバーレイに短いメッセージを数秒表示する。
+fn show_overlay_message(pipeline: &Arc<Pipeline>, handle: &tauri::AppHandle, msg: &str) {
+    if pipeline.is_recording() {
+        return;
+    }
+    let _ = handle.emit("overlay-error", msg.to_string());
+    show_overlay_panel(handle);
+    let pipeline = pipeline.clone();
+    let handle = handle.clone();
+    let gen_before = pipeline.current_task_gen();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // 表示中に録音や処理が始まっていたら、そちらの表示を消さない
+        if pipeline.is_recording() || pipeline.current_task_gen() != gen_before {
+            return;
+        }
+        let _ = handle.emit("recording-state", "idle");
+        if let Some(w) = handle.get_webview_window("overlay") {
+            let _ = w.hide();
+        }
+    });
+}
+
+/// 処理エラーをオーバーレイに表示しておく時間。
+const OVERLAY_ERROR_DURATION: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn spawn_stop_and_process(
     pipeline: &Arc<Pipeline>,
     handle: &tauri::AppHandle,
@@ -404,8 +561,22 @@ fn spawn_stop_and_process(
                 tracing::info!("pipeline: done, no text to inject");
             }
             Err(e) => {
-                tracing::error!("pipeline error: {e}");
+                tracing::error!("pipeline error: {e:#}");
+                // 設定画面向けに詳細、オーバーレイ向けに短い要約を通知する
                 let _ = handle_task.emit("error", e.to_string());
+                let _ =
+                    handle_task.emit("overlay-error", coatype_lib::api::error::short_message(&e));
+                // オーバーレイを非表示設定にしていてもエラーは見せる
+                show_overlay_panel(&handle_task);
+                tokio::time::sleep(OVERLAY_ERROR_DURATION).await;
+                // 表示中に次の録音・処理が始まっていたら、そちらの UI を消さない
+                if !pipeline_task.is_latest_task_gen(gen) || pipeline_task.is_recording() {
+                    let mut cur = lock_or_recover(&pipeline_task.current_task);
+                    if cur.as_ref().map(|t| t.gen) == Some(gen) {
+                        *cur = None;
+                    }
+                    return;
+                }
             }
         }
         // タスク完了時に current_task を解放する。ただし自分が登録した世代の

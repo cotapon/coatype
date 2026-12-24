@@ -1,5 +1,6 @@
 use crate::commands::ActiveShortcut;
 use crate::config::settings::ActionKind;
+use crate::util::lock_or_recover;
 use rdev::{grab, Event, EventType, Key};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +24,8 @@ pub enum ShortcutEvent {
         binding_id: String,
     },
     Cancel,
+    /// 直近の文字起こし結果をもう一度入力する
+    PasteLast,
 }
 
 #[derive(Debug, Clone)]
@@ -42,8 +45,15 @@ impl ShortcutKey {
                 // 最後に押しても全キーが揃った瞬間に一致する。
                 // is_part を必須にすることで、コンボ成立中に無関係なキーを押しても
                 // 再発火しない(HandsFree / Cancel の誤発火防止)。
-                let is_part = *key == pressed || modifiers.contains(&pressed);
-                is_part && held.contains(key) && modifiers.iter().all(|m| held.contains(m))
+                // コンボ内の Shift / ⌘ / Ctrl は左右どちらでも一致させる (⌘⇧V を右 Shift で
+                // 押しても効くように)。Option は単独キーとして左右を区別して使うため区別したまま。
+                let is_part =
+                    *key == pressed || modifiers.iter().any(|m| same_modifier(*m, pressed));
+                is_part
+                    && held.contains(key)
+                    && modifiers
+                        .iter()
+                        .all(|m| held.iter().any(|h| same_modifier(*m, *h)))
             }
         }
     }
@@ -51,9 +61,26 @@ impl ShortcutKey {
     fn is_part_of(&self, k: Key) -> bool {
         match self {
             ShortcutKey::Single(sk) => *sk == k,
-            ShortcutKey::Combo { modifiers, key } => *key == k || modifiers.contains(&k),
+            ShortcutKey::Combo { modifiers, key } => {
+                *key == k || modifiers.iter().any(|m| same_modifier(*m, k))
+            }
         }
     }
+}
+
+/// コンボの修飾キーとして同一視するか (Shift / Meta / Control は左右を区別しない)。
+fn same_modifier(a: Key, b: Key) -> bool {
+    use Key::*;
+    a == b
+        || matches!(
+            (a, b),
+            (ShiftLeft, ShiftRight)
+                | (ShiftRight, ShiftLeft)
+                | (MetaLeft, MetaRight)
+                | (MetaRight, MetaLeft)
+                | (ControlLeft, ControlRight)
+                | (ControlRight, ControlLeft)
+        )
 }
 
 pub struct RegisteredBinding {
@@ -61,6 +88,148 @@ pub struct RegisteredBinding {
     pub action: ActionKind,
     pub shortcut: ShortcutKey,
     pub enabled: bool,
+}
+
+/// キーイベントからショートカットイベントを導出する状態機械。
+///
+/// rdev の grab コールバックから切り出した純粋ロジック (テスト可能にするため)。
+pub struct KeyTracker {
+    held_keys: HashSet<Key>,
+    /// id → is_held: PTT バインドごとに押し下げ状態を追跡
+    binding_held: HashMap<String, bool>,
+    /// 押下中キーの KeyPress を「解放の取りこぼし」とみなして回復するか。
+    /// macOS は vendor rdev でキーリピートを除外しているので、押下中キーの KeyPress は
+    /// 他の常駐アプリ (Aqua Voice 等) に KeyRelease を握り潰されたことを意味する。
+    /// Windows はキーリピートがそのまま届くため無効にする。
+    recover_missed_release: bool,
+    /// 他のアプリに渡さず握り潰したキー。押下を握り潰したキーは解放も握り潰す。
+    swallowed_keys: HashSet<Key>,
+    /// 直前に処理したイベントを握り潰すべきか ([`Self::should_swallow`])。
+    swallow_last: bool,
+}
+
+impl KeyTracker {
+    pub fn new(recover_missed_release: bool) -> Self {
+        Self {
+            held_keys: HashSet::new(),
+            binding_held: HashMap::new(),
+            recover_missed_release,
+            swallowed_keys: HashSet::new(),
+            swallow_last: false,
+        }
+    }
+
+    /// 直前の `on_event` のイベントを他のアプリに渡さず握り潰すべきか。
+    ///
+    /// CoAType は基本的にキーを奪わないが、「直前の結果を貼り付け」は貼り付け先
+    /// アプリで同じキーに割り当てられた操作と二重に動かないよう、一致したキーを握り潰す。
+    pub fn should_swallow(&self) -> bool {
+        self.swallow_last
+    }
+
+    pub fn on_event(
+        &mut self,
+        event_type: &EventType,
+        bindings: &[RegisteredBinding],
+    ) -> Vec<ShortcutEvent> {
+        let mut out = Vec::new();
+        self.swallow_last = false;
+        match *event_type {
+            EventType::KeyPress(k) => {
+                let mut already_held = self.held_keys.contains(&k);
+                if already_held && self.recover_missed_release {
+                    // ショートカットに関係ないキー (文字キー等) の取りこぼしは日常的に起きるうえ
+                    // 動作に影響しないので、ログを汚さないよう debug に留める
+                    if bindings
+                        .iter()
+                        .any(|b| b.enabled && b.shortcut.is_part_of(k))
+                    {
+                        tracing::warn!(
+                            "shortcut: missed release detected for {:?}, treating as re-press",
+                            k
+                        );
+                    } else {
+                        tracing::debug!("shortcut: missed release detected for {:?}", k);
+                    }
+                    self.release(k, bindings, &mut out);
+                    already_held = false;
+                }
+                self.held_keys.insert(k);
+
+                // 同じ押下で録音開始とハンズフリーの両方に一致した場合 (同じキーを両方に
+                // 割り当てた場合) はハンズフリーを優先する。両方送ると「開始→即停止」に
+                // なり録音が 0 秒で終わってしまう。
+                let hands_free_matched = bindings.iter().any(|b| {
+                    b.enabled
+                        && b.action == ActionKind::HandsFree
+                        && b.shortcut.matches_press(k, &self.held_keys)
+                });
+
+                for binding in bindings.iter().filter(|b| b.enabled) {
+                    if !binding.shortcut.matches_press(k, &self.held_keys) {
+                        continue;
+                    }
+                    match binding.action {
+                        ActionKind::StartRecord if hands_free_matched => {}
+                        ActionKind::StartRecord => {
+                            let held = self.binding_held.entry(binding.id.clone()).or_insert(false);
+                            if !already_held && !*held {
+                                *held = true;
+                                out.push(ShortcutEvent::StartRecording {
+                                    binding_id: binding.id.clone(),
+                                    mode: RecordMode::PushToTalk,
+                                });
+                            }
+                        }
+                        ActionKind::HandsFree => {
+                            if !already_held {
+                                tracing::info!("shortcut: hands_free key detected ({:?})", k);
+                                out.push(ShortcutEvent::StartRecording {
+                                    binding_id: binding.id.clone(),
+                                    mode: RecordMode::HandsFree,
+                                });
+                            }
+                        }
+                        ActionKind::Cancel => {
+                            if !already_held {
+                                out.push(ShortcutEvent::Cancel);
+                            }
+                        }
+                        ActionKind::PasteLast => {
+                            // キーリピート (Windows) も含めて握り潰し、発火は最初の押下だけ
+                            self.swallow_last = true;
+                            self.swallowed_keys.insert(k);
+                            if !already_held {
+                                out.push(ShortcutEvent::PasteLast);
+                            }
+                        }
+                        ActionKind::Unknown => {}
+                    }
+                }
+            }
+            EventType::KeyRelease(k) => self.release(k, bindings, &mut out),
+            _ => {}
+        }
+        out
+    }
+
+    fn release(&mut self, k: Key, bindings: &[RegisteredBinding], out: &mut Vec<ShortcutEvent>) {
+        self.held_keys.remove(&k);
+        if self.swallowed_keys.remove(&k) {
+            self.swallow_last = true;
+        }
+        for binding in bindings.iter().filter(|b| b.enabled) {
+            if binding.action == ActionKind::StartRecord {
+                let held = self.binding_held.entry(binding.id.clone()).or_insert(false);
+                if *held && binding.shortcut.is_part_of(k) {
+                    *held = false;
+                    out.push(ShortcutEvent::StopRecording {
+                        binding_id: binding.id.clone(),
+                    });
+                }
+            }
+        }
+    }
 }
 
 pub fn start(
@@ -71,86 +240,84 @@ pub fn start(
     handle: AppHandle,
 ) {
     std::thread::spawn(move || {
-        set_active(&active, "ok", None);
-
-        let mut held_keys: HashSet<Key> = HashSet::new();
-        // id → is_held: PTT バインドごとに押し下げ状態を追跡
-        let mut binding_held: HashMap<String, bool> = HashMap::new();
-
-        if let Err(e) = grab(move |event: Event| {
-            // キャプチャモーダルが開いているときはイベントを処理しない
-            if paused.load(Ordering::Relaxed) {
-                return Some(event);
+        // アクセシビリティ権限が無いとタップ作成に失敗する。権限を許可した後に
+        // アプリを再起動しなくても使えるよう、失敗後は権限付与を待って作成を再試行する。
+        let mut failed_before = false;
+        // 権限があるのに失敗し続ける場合 (権限以外の原因) に備えた再試行間隔の倍率
+        let mut backoff: u32 = 1;
+        loop {
+            if failed_before && !crate::permissions::is_accessibility_trusted() {
+                std::thread::sleep(TAP_RETRY_INTERVAL);
+                continue;
             }
 
-            let bindings_guard = bindings.lock().unwrap();
-
-            match event.event_type {
-                EventType::KeyPress(k) => {
-                    let already_held = held_keys.contains(&k);
-                    held_keys.insert(k);
-
-                    for binding in bindings_guard.iter().filter(|b| b.enabled) {
-                        if !binding.shortcut.matches_press(k, &held_keys) {
-                            continue;
-                        }
-                        match binding.action {
-                            ActionKind::StartRecord => {
-                                let held = binding_held.entry(binding.id.clone()).or_insert(false);
-                                if !already_held && !*held {
-                                    *held = true;
-                                    let _ = tx.send(ShortcutEvent::StartRecording {
-                                        binding_id: binding.id.clone(),
-                                        mode: RecordMode::PushToTalk,
-                                    });
-                                }
-                            }
-                            ActionKind::HandsFree => {
-                                if !already_held {
-                                    tracing::info!("shortcut: hands_free key detected ({:?})", k);
-                                    let _ = tx.send(ShortcutEvent::StartRecording {
-                                        binding_id: binding.id.clone(),
-                                        mode: RecordMode::HandsFree,
-                                    });
-                                }
-                            }
-                            ActionKind::Cancel => {
-                                if !already_held {
-                                    let _ = tx.send(ShortcutEvent::Cancel);
-                                }
-                            }
-                            ActionKind::Unknown => {}
-                        }
-                    }
-                }
-                EventType::KeyRelease(k) => {
-                    held_keys.remove(&k);
-
-                    for binding in bindings_guard.iter().filter(|b| b.enabled) {
-                        if binding.action == ActionKind::StartRecord {
-                            let held = binding_held.entry(binding.id.clone()).or_insert(false);
-                            if *held && binding.shortcut.is_part_of(k) {
-                                *held = false;
-                                let _ = tx.send(ShortcutEvent::StopRecording {
-                                    binding_id: binding.id.clone(),
-                                });
-                            }
-                        }
-                    }
-                }
-                _ => {}
+            set_active(&active, "ok", None);
+            if failed_before {
+                tracing::info!("shortcut: retrying event tap after permission change");
+                let _ = handle.emit("shortcut-status", "ok");
             }
 
-            drop(bindings_guard);
-            Some(event)
-        }) {
-            let msg = format!("イベントタップ作成失敗: {e:?}");
-            tracing::error!("{msg}");
-            set_active(&active, "tap_failed", Some(msg.clone()));
-            let _ = handle.emit("shortcut-error", msg);
+            let mut tracker = KeyTracker::new(cfg!(target_os = "macos"));
+            let bindings = bindings.clone();
+            let paused = paused.clone();
+            let tx = tx.clone();
+
+            // grab は成功するとランループに入って戻らない。戻ってきた = タップ作成失敗
+            let result = grab(move |event: Event| {
+                // キャプチャモーダルが開いているときはイベントを処理しない
+                if paused.load(Ordering::Relaxed) {
+                    return Some(event);
+                }
+
+                // CoAType 自身が送った貼り付けキー (⌘V / Ctrl+V) の押下には反応しない。
+                // ユーザーが修飾キーを押したままだと「直前の結果を貼り付け」のキー
+                // (⌃⌘V 等) に一致して連鎖発火するため。
+                if matches!(event.event_type, EventType::KeyPress(_))
+                    && crate::injector::is_injecting()
+                {
+                    return Some(event);
+                }
+
+                let (events, swallow) = {
+                    let bindings_guard = lock_or_recover(&bindings);
+                    let events = tracker.on_event(&event.event_type, &bindings_guard);
+                    (events, tracker.should_swallow())
+                };
+                for ev in events {
+                    let _ = tx.send(ev);
+                }
+                // CoAType は基本的にキーを奪わず他のアプリにもそのまま流す
+                // (例外は「直前の結果を貼り付け」のキーのみ)
+                if swallow {
+                    None
+                } else {
+                    Some(event)
+                }
+            });
+
+            if let Err(e) = result {
+                let msg = format!("イベントタップ作成失敗: {e:?}");
+                set_active(&active, "tap_failed", Some(msg.clone()));
+                if !failed_before {
+                    tracing::error!(
+                        "{msg} (アクセシビリティ権限を確認してください。許可されると自動で再試行します)"
+                    );
+                    let _ = handle.emit("shortcut-error", msg);
+                } else {
+                    let _ = handle.emit("shortcut-status", "tap_failed");
+                }
+                if failed_before && crate::permissions::is_accessibility_trusted() {
+                    backoff = (backoff * 2).min(15);
+                }
+                failed_before = true;
+            }
+            std::thread::sleep(TAP_RETRY_INTERVAL * backoff);
         }
     });
 }
+
+/// イベントタップ作成に失敗したときの再試行間隔。
+const TAP_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn set_active(active: &Arc<Mutex<ActiveShortcut>>, status: &str, error: Option<String>) {
     if let Ok(mut a) = active.lock() {
@@ -376,5 +543,136 @@ mod tests {
 
         held.insert(Key::MetaLeft);
         assert!(sk.matches_press(Key::MetaLeft, &held));
+    }
+    fn binding(id: &str, action: ActionKind, combo: &str) -> RegisteredBinding {
+        RegisteredBinding {
+            id: id.to_string(),
+            action,
+            shortcut: parse_shortcut(combo).unwrap(),
+            enabled: true,
+        }
+    }
+
+    fn is_start(ev: &ShortcutEvent, id: &str) -> bool {
+        matches!(ev, ShortcutEvent::StartRecording { binding_id, mode: RecordMode::PushToTalk } if binding_id == id)
+    }
+
+    fn is_stop(ev: &ShortcutEvent, id: &str) -> bool {
+        matches!(ev, ShortcutEvent::StopRecording { binding_id } if binding_id == id)
+    }
+
+    #[test]
+    fn tracker_press_release_emits_start_and_stop() {
+        let b = vec![binding("a", ActionKind::StartRecord, "rightoption")];
+        let mut t = KeyTracker::new(true);
+        let ev = t.on_event(&EventType::KeyPress(Key::AltGr), &b);
+        assert_eq!(ev.len(), 1);
+        assert!(is_start(&ev[0], "a"));
+        let ev = t.on_event(&EventType::KeyRelease(Key::AltGr), &b);
+        assert_eq!(ev.len(), 1);
+        assert!(is_stop(&ev[0], "a"));
+    }
+
+    #[test]
+    fn tracker_recovers_from_missed_release() {
+        // 他アプリに KeyRelease を握り潰されたケース: Press → (Release 欠落) → Press
+        let b = vec![binding("a", ActionKind::StartRecord, "rightoption")];
+        let mut t = KeyTracker::new(true);
+        t.on_event(&EventType::KeyPress(Key::AltGr), &b);
+        let ev = t.on_event(&EventType::KeyPress(Key::AltGr), &b);
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert!(is_stop(&ev[0], "a"));
+        assert!(is_start(&ev[1], "a"));
+        // 以後の通常の Release も正しく処理される
+        let ev = t.on_event(&EventType::KeyRelease(Key::AltGr), &b);
+        assert_eq!(ev.len(), 1);
+        assert!(is_stop(&ev[0], "a"));
+    }
+
+    #[test]
+    fn tracker_without_recovery_ignores_repeat_press() {
+        // Windows: キーリピートで押下中キーの KeyPress が届くため、無視しなければならない
+        let b = vec![binding("a", ActionKind::StartRecord, "rightcontrol")];
+        let mut t = KeyTracker::new(false);
+        t.on_event(&EventType::KeyPress(Key::ControlRight), &b);
+        let ev = t.on_event(&EventType::KeyPress(Key::ControlRight), &b);
+        assert!(ev.is_empty(), "{ev:?}");
+    }
+
+    #[test]
+    fn tracker_same_key_for_ptt_and_hands_free_prefers_hands_free() {
+        let b = vec![
+            binding("ptt", ActionKind::StartRecord, "rightoption"),
+            binding("hf", ActionKind::HandsFree, "rightoption"),
+        ];
+        let mut t = KeyTracker::new(true);
+        let ev = t.on_event(&EventType::KeyPress(Key::AltGr), &b);
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert!(matches!(
+            &ev[0],
+            ShortcutEvent::StartRecording { binding_id, mode: RecordMode::HandsFree } if binding_id == "hf"
+        ));
+        // PTT として押下中扱いにしていないので、離しても停止イベントは出ない
+        assert!(t
+            .on_event(&EventType::KeyRelease(Key::AltGr), &b)
+            .is_empty());
+    }
+
+    #[test]
+    fn tracker_ptt_then_hands_free_combo_emits_both_in_order() {
+        // 録音キー (右 Option) を押しながら Space → PTT 開始 → ハンズフリー
+        let b = vec![
+            binding("ptt", ActionKind::StartRecord, "rightoption"),
+            binding("hf", ActionKind::HandsFree, "rightoption+space"),
+        ];
+        let mut t = KeyTracker::new(true);
+        let ev = t.on_event(&EventType::KeyPress(Key::AltGr), &b);
+        assert!(is_start(&ev[0], "ptt"));
+        let ev = t.on_event(&EventType::KeyPress(Key::Space), &b);
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert!(matches!(
+            &ev[0],
+            ShortcutEvent::StartRecording {
+                mode: RecordMode::HandsFree,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn tracker_paste_last_fires_once_and_swallows_key() {
+        let b = vec![binding("p", ActionKind::PasteLast, "leftmeta+leftshift+v")];
+        let mut t = KeyTracker::new(false);
+        t.on_event(&EventType::KeyPress(Key::MetaLeft), &b);
+        assert!(!t.should_swallow(), "修飾キーは握り潰さない");
+        // 右 Shift でも一致する
+        t.on_event(&EventType::KeyPress(Key::ShiftRight), &b);
+        let ev = t.on_event(&EventType::KeyPress(Key::KeyV), &b);
+        assert!(
+            matches!(ev.as_slice(), [ShortcutEvent::PasteLast]),
+            "{ev:?}"
+        );
+        assert!(t.should_swallow());
+        // キーリピート (Windows): 発火しないが握り潰す
+        let ev = t.on_event(&EventType::KeyPress(Key::KeyV), &b);
+        assert!(ev.is_empty());
+        assert!(t.should_swallow());
+        // V の解放も握り潰し、修飾キーの解放は通す
+        t.on_event(&EventType::KeyRelease(Key::KeyV), &b);
+        assert!(t.should_swallow());
+        t.on_event(&EventType::KeyRelease(Key::ShiftRight), &b);
+        assert!(!t.should_swallow());
+    }
+
+    #[test]
+    fn tracker_plain_v_and_cmd_v_are_not_swallowed() {
+        let b = vec![binding("p", ActionKind::PasteLast, "leftmeta+leftshift+v")];
+        let mut t = KeyTracker::new(false);
+        let ev = t.on_event(&EventType::KeyPress(Key::KeyV), &b);
+        assert!(ev.is_empty() && !t.should_swallow());
+        t.on_event(&EventType::KeyRelease(Key::KeyV), &b);
+        t.on_event(&EventType::KeyPress(Key::MetaLeft), &b);
+        let ev = t.on_event(&EventType::KeyPress(Key::KeyV), &b);
+        assert!(ev.is_empty() && !t.should_swallow());
     }
 }

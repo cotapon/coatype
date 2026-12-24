@@ -219,6 +219,10 @@
 //! Event data returned by the `listen` and `grab` functions can be serialized and de-serialized with
 //! Serde if you install this library with the `serialize` feature.
 mod rdev;
+
+/// CoAType 変更: CoAType 自身が送った合成キーイベントの印 (macOS の
+/// `EVENT_SOURCE_USER_DATA`)。grab はこの印の付いたイベントをコールバックに渡さない。
+pub const COATYPE_SYNTHETIC_EVENT_MARKER: i64 = 0x434F_4154_5950_45; // "COATYPE"
 pub use crate::rdev::{
     Button, DisplayError, Event, EventType, GrabCallback, GrabError, Key, KeyboardState,
     ListenError, SimulateError,

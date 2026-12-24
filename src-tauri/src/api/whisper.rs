@@ -19,8 +19,12 @@ struct WhisperResponse {
 
 impl WhisperClient {
     pub fn new(base: String, model: String, auth_kind: AuthKind, api_key: String) -> Self {
+        // timeout はアップロード + STT 処理を含む全体時間に効く。長時間録音では
+        // 120 秒だと不足するため 300 秒に設定し、接続確立の失敗は connect_timeout
+        // で早期に検出する。
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(300))
             .build()
             .expect("reqwest client");
         Self {

@@ -53,6 +53,15 @@ pub const kCGEventMaskForAllEvents: u64 = (1 << CGEventType::LeftMouseDown as u6
     + (1 << CGEventType::FlagsChanged as u64)
     + (1 << CGEventType::ScrollWheel as u64);
 
+/// キーボード系イベントのみのマスク (CoAType 変更)。
+/// CoAType はキー入力しか使わないため、マウス移動・スクロールをタップに流さない。
+/// 全イベントを流すとマウスを動かすたびにコールバックが走り、他の常駐アプリの
+/// タップと合わせて処理が遅れたとき macOS にタップを無効化されやすくなる。
+#[allow(non_upper_case_globals)]
+pub const kCGEventMaskForKeyboardEvents: u64 = (1 << CGEventType::KeyDown as u64)
+    + (1 << CGEventType::KeyUp as u64)
+    + (1 << CGEventType::FlagsChanged as u64);
+
 #[cfg(target_os = "macos")]
 #[link(name = "Cocoa", kind = "framework")]
 extern "C" {
@@ -114,17 +123,7 @@ pub unsafe fn convert(
             let code = cg_event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
             let code = code.try_into().ok()?;
             let flags = cg_event.get_flags();
-            // キーごとのフラグビットが落ちたかどうかで KeyRelease を判定する。
-            // flags < LAST_FLAGS という数値比較だと、別の修飾キーが変化した際に
-            // 保持中のキーの疑似 KeyRelease が誤発火するため使用しない。
-            let is_release = {
-                let bit = flag_bit_for_keycode(code);
-                if bit != 0 {
-                    (LAST_FLAGS.bits() & bit) != 0 && (flags.bits() & bit) == 0
-                } else {
-                    flags < LAST_FLAGS
-                }
-            };
+            let is_release = modifier_is_release(code, flags.bits(), LAST_FLAGS.bits());
             LAST_FLAGS = flags;
             if is_release {
                 Some(EventType::KeyRelease(key_from_code(code)))
@@ -160,6 +159,55 @@ pub unsafe fn convert(
     None
 }
 
+/// FlagsChanged イベントが修飾キーの「離した」を表すかを判定する。
+///
+/// 左右別のデバイス依存ビット (NX_DEVICE*KEYMASK) が立っていれば、それだけで
+/// 押下/解放を判定する。直前状態 (LAST_FLAGS) に依存しないため、他の常駐アプリに
+/// イベントを握り潰されて状態がずれても次のイベントで自己回復し、
+/// 左 Option を押したまま右 Option を離した場合も正しく解放と判定できる。
+/// デバイスビットを持たない合成イベント向けに、従来の汎用ビット比較へフォールバックする。
+pub fn modifier_is_release(code: u16, flags: u64, last_flags: u64) -> bool {
+    let (device_bit, other_side_bit) = device_bits_for_keycode(code);
+    let generic_bit = flag_bit_for_keycode(code);
+    if device_bit != 0 && (flags & (device_bit | other_side_bit)) != 0 {
+        // デバイスビットが有効なイベント: 自分のビットが落ちていれば解放
+        return (flags & device_bit) == 0;
+    }
+    if device_bit != 0 && (flags & generic_bit) == 0 {
+        // 左右どちらのデバイスビットも汎用ビットも立っていない = 全解放
+        return true;
+    }
+    if generic_bit != 0 {
+        (last_flags & generic_bit) != 0 && (flags & generic_bit) == 0
+    } else {
+        flags < last_flags
+    }
+}
+
+/// macOS キーコード → (自分側のデバイス依存ビット, 反対側のデバイス依存ビット)。
+/// IOKit の NX_DEVICE{L,R}{CTL,SHIFT,CMD,ALT}KEYMASK に対応する。
+fn device_bits_for_keycode(code: u16) -> (u64, u64) {
+    const LCTL: u64 = 0x0000_0001;
+    const LSHIFT: u64 = 0x0000_0002;
+    const RSHIFT: u64 = 0x0000_0004;
+    const LCMD: u64 = 0x0000_0008;
+    const RCMD: u64 = 0x0000_0010;
+    const LALT: u64 = 0x0000_0020;
+    const RALT: u64 = 0x0000_0040;
+    const RCTL: u64 = 0x0000_2000;
+    match code {
+        56 => (LSHIFT, RSHIFT),
+        60 => (RSHIFT, LSHIFT),
+        59 => (LCTL, RCTL),
+        62 => (RCTL, LCTL),
+        58 => (LALT, RALT),
+        61 => (RALT, LALT),
+        55 => (LCMD, RCMD),
+        54 => (RCMD, LCMD),
+        _ => (0, 0),
+    }
+}
+
 /// macOS キーコード → 対応する CGEventFlags ビット。
 /// FlagsChanged イベントで KeyRelease を正確に判定するために使用する。
 fn flag_bit_for_keycode(code: u16) -> u64 {
@@ -171,5 +219,40 @@ fn flag_bit_for_keycode(code: u16) -> u64 {
         57 => CGEventFlags::CGEventFlagAlphaShift.bits(),
         63 => CGEventFlags::CGEventFlagSecondaryFn.bits(),
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod coatype_tests {
+    use super::modifier_is_release;
+
+    const ALT: u64 = 0x0008_0000; // CGEventFlagAlternate
+    const LALT: u64 = 0x20;
+    const RALT: u64 = 0x40;
+    const RIGHT_OPTION: u16 = 61;
+
+    #[test]
+    fn right_option_press_and_release_with_device_bits() {
+        assert!(!modifier_is_release(RIGHT_OPTION, ALT | RALT, 0));
+        assert!(modifier_is_release(RIGHT_OPTION, 0, ALT | RALT));
+    }
+
+    #[test]
+    fn right_option_release_while_left_option_held() {
+        // 左 Option を押したまま右 Option を離す: 汎用ビットは残るが右のデバイスビットが落ちる
+        assert!(modifier_is_release(RIGHT_OPTION, ALT | LALT, ALT | LALT | RALT));
+        assert!(!modifier_is_release(RIGHT_OPTION, ALT | LALT | RALT, ALT | LALT));
+    }
+
+    #[test]
+    fn self_heals_when_previous_release_was_swallowed() {
+        // 直前の解放が握り潰され last_flags に右 Option が残っていても、押下として判定する
+        assert!(!modifier_is_release(RIGHT_OPTION, ALT | RALT, ALT | RALT));
+    }
+
+    #[test]
+    fn synthetic_events_without_device_bits_fall_back() {
+        assert!(!modifier_is_release(RIGHT_OPTION, ALT, 0));
+        assert!(modifier_is_release(RIGHT_OPTION, 0, ALT));
     }
 }

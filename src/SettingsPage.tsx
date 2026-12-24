@@ -167,12 +167,33 @@ export function SettingsPage() {
     const ul2 = listen<string>("error", (e) => {
       flash("error", e.payload);
     });
+    // 権限付与後にリスナーが自動復帰した / 再試行に失敗した、の通知
+    const ul3 = listen<string>("shortcut-status", () => {
+      refreshListenerState();
+      checkAccessibility().then(setAccessibilityOk).catch(console.error);
+    });
 
     return () => {
       ul1.then((fn) => fn());
       ul2.then((fn) => fn());
+      ul3.then((fn) => fn());
     };
   }, []);
+
+  // アクセシビリティ未許可の間は定期的に再確認し、許可されたら警告を自動で消す
+  // (「再確認」ボタンを押さなくても反映されるように)。
+  useEffect(() => {
+    if (accessibilityOk) return;
+    const t = window.setInterval(() => {
+      checkAccessibility()
+        .then((ok) => {
+          setAccessibilityOk(ok);
+          if (ok) refreshListenerState();
+        })
+        .catch(console.error);
+    }, 2000);
+    return () => window.clearInterval(t);
+  }, [accessibilityOk]);
 
   useEffect(() => {
     if (pane === "history")
@@ -479,7 +500,10 @@ function GeneralPane({
             <Alert.Title>アクセシビリティ権限が必要です</Alert.Title>
             <Alert.Description>
               グローバルショートカットを使うには「システム設定 → プライバシーとセキュリティ →
-              アクセシビリティ」で CoAType を許可してください。
+              アクセシビリティ」で CoAType を許可してください。許可すると自動で有効になります。
+              オンにしても反映されない場合は、一覧の CoAType
+              を「−」で削除してから追加し直してください
+              (アプリを入れ替えた後は古い許可が新しいアプリに引き継がれないことがあります)。
             </Alert.Description>
             <div className="mt-2 flex gap-2">
               <Button size="sm" variant="secondary" onPress={() => openAccessibilitySettings()}>
@@ -563,6 +587,18 @@ function GeneralPane({
             description="録音・処理中にインジケーターを画面下部に表示します"
             isSelected={settings.show_overlay}
             onChange={(v) => set({ show_overlay: v })}
+          />
+          <OptionRow
+            title="録音キー2回押しでハンズフリー"
+            description="録音キーを素早く2回押すと、キーを離しても録音を継続します。もう一度押すと停止します"
+            isSelected={settings.double_tap_hands_free}
+            onChange={(v) => set({ double_tap_hands_free: v })}
+          />
+          <OptionRow
+            title="クリップボードを使わずに入力する"
+            description="対応しているアプリでは文字を直接入力し、クリップボードの内容を変更しません。対応していないアプリ (一部のブラウザ・ターミナル等) ではこれまでどおり貼り付けで入力します"
+            isSelected={settings.direct_insert}
+            onChange={(v) => set({ direct_insert: v })}
           />
         </Panel>
       </Section>
@@ -724,6 +760,30 @@ function StatusCard({
 }) {
   const [testState, setTestState] = useState<TestState>("idle");
   const [testResult, setTestResult] = useState<string | null>(null);
+  // 文字起こし待ちの経過秒数。応答しない STT サーバーで「終わらないスピナー」に
+  // 見えないよう、待ち時間を表示してキャンセルできるようにする。
+  const [elapsed, setElapsed] = useState(0);
+  // STT が応答せず自動で再試行している最中か
+  const [retrying, setRetrying] = useState(false);
+  // キャンセル後に遅れて返ってきた結果を捨てるための世代番号
+  const testGen = useRef(0);
+
+  useEffect(() => {
+    if (testState !== "transcribing") return;
+    const p = listen("stt-retry", () => setRetrying(true));
+    return () => {
+      p.then((fn) => fn());
+    };
+  }, [testState]);
+
+  useEffect(() => {
+    if (testState !== "transcribing") return;
+    setElapsed(0);
+    setRetrying(false);
+    const started = Date.now();
+    const t = window.setInterval(() => setElapsed(Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => window.clearInterval(t);
+  }, [testState]);
 
   const handleTest = async () => {
     if (testState === "idle") {
@@ -737,17 +797,28 @@ function StatusCard({
         onError(`録音テスト開始に失敗: ${e}`);
       }
     } else if (testState === "recording") {
+      const gen = ++testGen.current;
       setTestState("transcribing");
       try {
         const text = await stopTestRecording();
-        setTestResult(text);
+        if (gen === testGen.current) setTestResult(text);
       } catch (e) {
-        onError(`録音テストに失敗: ${e}`);
+        if (gen === testGen.current) onError(`録音テストに失敗: ${e}`);
       } finally {
-        await setListenerPaused(false).catch(() => {});
-        setTestState("idle");
+        if (gen === testGen.current) {
+          await setListenerPaused(false).catch(() => {});
+          setTestState("idle");
+        }
       }
     }
+  };
+
+  // 文字起こし待ちを打ち切る。バックエンドの STT 呼び出しはタイムアウトで終わるが、
+  // テストは履歴保存も挿入もしないので結果を待たずに UI を戻してよい。
+  const handleCancelTest = () => {
+    testGen.current++;
+    setListenerPaused(false).catch(() => {});
+    setTestState("idle");
   };
 
   // 録音テスト中はリスナー状態に関わらずテスト用の表示を優先する
@@ -764,8 +835,12 @@ function StatusCard({
     subtitle = "もう一度「停止」を押すと文字起こしします";
   } else if (transcribing) {
     dotClass = "bg-warning";
-    title = "文字起こし中…";
-    subtitle = "STT で音声を処理しています";
+    title = `${retrying ? "再試行中…" : "文字起こし中…"} ${elapsed}秒`;
+    subtitle = retrying
+      ? "STT サーバーから応答が無かったため、もう一度送信しています"
+      : elapsed >= 10
+        ? "STT サーバーの応答に時間がかかっています。キャンセルしてエンドポイント設定を確認できます"
+        : "STT で音声を処理しています";
   } else if (listenerState?.status === "tap_failed") {
     dotClass = "bg-danger";
     title = "リスナー停止";
@@ -791,21 +866,19 @@ function StatusCard({
           <div className="text-lg font-bold text-foreground">{title}</div>
           <div className="truncate text-sm text-muted">{subtitle}</div>
         </div>
-        <Button
-          variant="secondary"
-          className="shrink-0 gap-1.5"
-          onPress={handleTest}
-          isDisabled={transcribing}
-        >
-          {transcribing ? (
+        {transcribing ? (
+          <Button variant="secondary" className="shrink-0 gap-1.5" onPress={handleCancelTest}>
             <Spinner size="sm" color="current" />
-          ) : (
+            キャンセル
+          </Button>
+        ) : (
+          <Button variant="secondary" className="shrink-0 gap-1.5" onPress={handleTest}>
             <span className="text-accent">
               <IconWaveform className="size-4" />
             </span>
-          )}
-          {recording ? "停止" : "録音テスト"}
-        </Button>
+            {recording ? "停止" : "録音テスト"}
+          </Button>
+        )}
       </div>
 
       <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -850,12 +923,13 @@ function SummaryItem({
 
 // --------------- KeybindingsSection ---------------
 
-const ACTION_ORDER: ActionKind[] = ["start_record", "hands_free", "cancel"];
+const ACTION_ORDER: ActionKind[] = ["start_record", "hands_free", "cancel", "paste_last"];
 
 const ACTION_ICONS: Record<ActionKind, React.ComponentType<{ className?: string }>> = {
   start_record: IconMic,
   hands_free: IconHand,
   cancel: IconX,
+  paste_last: IconCopy,
   unknown: IconWarning,
 };
 
@@ -863,6 +937,7 @@ const ACTION_ROW_LABELS: Record<ActionKind, string> = {
   start_record: "録音開始",
   hands_free: "ハンズフリー開始",
   cancel: "キャンセル",
+  paste_last: "直前の結果を貼り付け",
   unknown: "不明なアクション",
 };
 
@@ -881,6 +956,15 @@ function KeybindingsSection({
   const [capture, setCapture] = useState<CaptureState | null>(null);
 
   const byAction = (action: ActionKind) => bindings.filter((b) => b.action === action);
+
+  // ハンズフリーに録音開始と同じキーを割り当てると、そのキーは押すたびにハンズフリーの
+  // 開始/停止になり、長押し録音が使えなくなる (バックエンドはハンズフリーを優先する)。
+  const recordCombos = new Set(
+    bindings.filter((b) => b.action === "start_record" && b.enabled).map((b) => b.combo),
+  );
+  const isSameAsRecordKey = (b: KeyBinding) =>
+    b.action === "hands_free" && recordCombos.has(b.combo);
+  const hasSameKeyConflict = bindings.some(isSameAsRecordKey);
 
   const addBinding = (action: ActionKind, combo: string) => {
     onChange([...bindings, { id: crypto.randomUUID(), action, combo, enabled: true }]);
@@ -950,6 +1034,11 @@ function KeybindingsSection({
                       <IconWarning className="size-4" />
                     </span>
                   )}
+                  {isSameAsRecordKey(binding) && (
+                    <span className="text-warning" title="録音開始と同じキーです">
+                      <IconWarning className="size-4" />
+                    </span>
+                  )}
                   <div className="ml-1 flex items-center gap-1.5">
                     <Button
                       isIconOnly
@@ -987,6 +1076,30 @@ function KeybindingsSection({
           キーバインドを追加
         </button>
       </Panel>
+      {hasSameKeyConflict ? (
+        <p className="mt-2 flex gap-1.5 text-xs text-warning">
+          <IconWarning className="mt-px size-3.5 shrink-0" />
+          ハンズフリー開始に録音開始と同じキーが割り当てられています。このキーは押すたびにハンズフリーの開始/停止になり、長押しでの録音は使えません。長押し録音も使いたい場合は、ハンズフリー開始を削除して「録音キー2回押しでハンズフリー」を使うか、別のキー
+          (例: 録音キー+Space) を割り当ててください。
+        </p>
+      ) : (
+        <p className="mt-2 text-xs text-muted">
+          ハンズフリーは、録音キーを素早く2回押す (オプションで設定)
+          か、録音キーを押しながらハンズフリー開始キーを押しても始められます。
+        </p>
+      )}
+      {bindings.some((b) => b.action === "paste_last" && b.enabled) ? (
+        <p className="mt-1 text-xs text-muted">
+          「直前の結果を貼り付け」は最後の文字起こし結果をもう一度入力します。このキーは CoAType
+          が優先するため、アプリ側で同じキーに割り当てられた操作は使えなくなります (⌘⇧V /
+          Ctrl+Shift+V など、アプリでよく使うキーは避けてください)。
+        </p>
+      ) : (
+        <p className="mt-1 text-xs text-muted">
+          「キーバインドを追加」から「直前の結果を貼り付け」を割り当てると、最後の文字起こし結果を
+          もう一度入力できます。過去の結果は「履歴」からコピーすることもできます。
+        </p>
+      )}
 
       {capture && (
         <CaptureModal

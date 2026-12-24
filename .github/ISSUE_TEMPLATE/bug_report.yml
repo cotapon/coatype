@@ -30,8 +30,8 @@ body:
   - type: input
     id: macos-version
     attributes:
-      label: macOS バージョン
-      placeholder: 例）macOS 14.5 / macOS 26.0
+      label: OS とバージョン
+      placeholder: 例）macOS 26.0 / Windows 11 24H2
     validations:
       required: true
   - type: input
@@ -46,7 +46,9 @@ body:
     attributes:
       label: ログ・スクリーンショット（任意）
       description: |
-        `RUST_LOG=debug npm run tauri dev` のログや、エラー画面のスクショがあれば貼ってください。
+        ログファイル (macOS: `~/Library/Logs/jp.co.cotapon.coatype/coatype.log` /
+        Windows: `%LOCALAPPDATA%\jp.co.cotapon.coatype\logs\coatype.log`) の該当部分や、
+        エラー画面のスクショがあれば貼ってください。API キーなどの秘密情報は含めないでください。
       render: shell
   - type: checkboxes
     id: checks
