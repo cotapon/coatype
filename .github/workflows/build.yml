@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   # lint・型チェック・ユニットテストを先に回し、失敗したら高コストなビルドを止める
   check:
@@ -94,8 +97,17 @@ jobs:
       - name: Install dependencies
         run: npm install
 
+      # フォークからの PR では Secrets が空になるため、アップデート用の署名を省いてビルドする
+      # (署名付きの配布物は release.yml がタグ push 時にだけ作る)
       - name: Build
-        run: npm run tauri build
+        shell: bash
+        run: |
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            npm run tauri build
+          else
+            echo "TAURI_SIGNING_PRIVATE_KEY が無いため、アップデート署名なしでビルドします"
+            npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          fi
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
