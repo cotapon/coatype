@@ -138,10 +138,19 @@ impl KeyTracker {
             EventType::KeyPress(k) => {
                 let mut already_held = self.held_keys.contains(&k);
                 if already_held && self.recover_missed_release {
-                    tracing::warn!(
-                        "shortcut: missed release detected for {:?}, treating as re-press",
-                        k
-                    );
+                    // ショートカットに関係ないキー (文字キー等) の取りこぼしは日常的に起きるうえ
+                    // 動作に影響しないので、ログを汚さないよう debug に留める
+                    if bindings
+                        .iter()
+                        .any(|b| b.enabled && b.shortcut.is_part_of(k))
+                    {
+                        tracing::warn!(
+                            "shortcut: missed release detected for {:?}, treating as re-press",
+                            k
+                        );
+                    } else {
+                        tracing::debug!("shortcut: missed release detected for {:?}", k);
+                    }
                     self.release(k, bindings, &mut out);
                     already_held = false;
                 }
