@@ -490,8 +490,8 @@ fn wav_stats(wav: &[u8]) -> (f64, i32) {
     }
     let mut sum_sq = 0.0_f64;
     let mut peak = 0_i32;
-    for c in sample_bytes.chunks_exact(2) {
-        let s = i16::from_le_bytes([c[0], c[1]]) as i32;
+    for c in sample_bytes.as_chunks::<2>().0 {
+        let s = i16::from_le_bytes(*c) as i32;
         sum_sq += (s as f64) * (s as f64);
         let a = s.abs();
         if a > peak {
