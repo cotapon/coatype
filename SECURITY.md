@@ -11,7 +11,6 @@ CoAType は **マイク音声・API キー・アクセシビリティ権限** �
 
 1. **GitHub Private Vulnerability Reporting（推奨）**
    このリポジトリの **Security タブ → "Report a vulnerability"** から報告してください。
-   （メンテナが GitHub の Private vulnerability reporting を有効化している必要があります。）
 
 2. **メール**
    上記が使えない場合は、リポジトリオーナー（[@cotapon](https://github.com/cotapon)）宛に連絡してください。
@@ -28,7 +27,12 @@ CoAType は **マイク音声・API キー・アクセシビリティ権限** �
 - 修正方針を相談し、パッチをリリースします。
 - 報告者のクレジットを希望される場合は、リリースノートに記載します。
 
+## サポート対象のバージョン
+
+修正は **最新のリリースのみ** に対して行います。アプリ内の自動アップデートで最新版に更新してください。
+
 ## 対象範囲の補足
 
-- API キーは `COATYPE_API_KEY` 環境変数または macOS Keychain にのみ保存されます。リポジトリにキーをハードコードする実装は存在しません。
-- ビルド成果物の署名鍵・証明書は GitHub Actions の Secrets で管理され、ソースには含まれません。
+- API キーは `COATYPE_API_KEY` 環境変数、または OS の資格情報ストア (macOS Keychain / Windows 資格情報マネージャー) にのみ保存されます。リポジトリにキーをハードコードする実装は存在しません。
+- ビルド成果物の署名鍵・証明書は GitHub Actions の Secrets で管理され、ソースには含まれません。署名付きの配布物はメンテナがタグを push したときだけ GitHub Actions で作られます。
+- 配布物には GitHub のビルド来歴の証明 (attestation) が付いています。`gh attestation verify <ダウンロードしたファイル> -R cotapon/coatype` で、このリポジトリから GitHub Actions でビルドされたものか確認できます (v1.3.1 以降)。

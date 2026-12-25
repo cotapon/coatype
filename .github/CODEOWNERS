@@ -1,0 +1,7 @@
+# 変更のレビュー担当 (PR を出すと自動でレビュー依頼が届く)
+* @cotapon
+
+# リリース・署名に関わるファイルは特に注意して確認する
+/.github/ @cotapon
+/src-tauri/tauri.conf.json @cotapon
+/src-tauri/vendor/ @cotapon

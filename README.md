@@ -186,7 +186,13 @@ npm test            # cargo test (HTTP はモック。実際の API は呼びま
 
 ### リリース
 
-`v*` タグを push すると、GitHub Actions の `release.yml` が macOS (署名・公証済み) と Windows のビルドを作成し、GitHub Releases に公開します。自動アップデート用の `latest.json` も同時に公開されます。
+`v*` タグを push すると、GitHub Actions の `release.yml` が macOS (署名・公証済み) と Windows のビルドを下書きのリリースにアップロードし、両方の配布物と自動アップデート用の `latest.json` が揃ったことを確認してから公開します。片方のビルドが失敗した場合は公開されないので、`gh run rerun <run id> --failed` で再実行してください。
+
+配布物にはビルド来歴の証明が付いています (v1.3.1 以降)。ダウンロードしたファイルが、このリポジトリから GitHub Actions でビルドされたものかは次のコマンドで確認できます。
+
+```bash
+gh attestation verify CoAType_<version>_aarch64.dmg -R cotapon/coatype
+```
 
 ---
 
