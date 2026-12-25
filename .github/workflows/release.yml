@@ -1,16 +1,50 @@
 name: Release
 
 # v* タグを push したときにリリースを作成する
-# 例: git tag v1.1.0 && git push --tags
+# 例: git tag -a v1.3.0 -m "CoAType v1.3.0" && git push origin v1.3.0
+#
+# 1. create-release: 下書き (draft) のリリースを作る
+# 2. release: macOS / Windows をビルドし、署名・公証して下書きにアップロードする
+#    (ビルド来歴の証明 (attestation) も付ける)
+# 3. publish-release: 両方の配布物と latest.json が揃ったことを確認してから公開する
+#    → 片方のビルドが失敗・取り消しでも、不完全なリリースが公開されない。
+#      失敗したジョブは `gh run rerun <run id> --failed` で再実行できる
 on:
   push:
     tags:
       - "v*"
 
+permissions:
+  contents: read
+
 jobs:
-  release:
+  create-release:
+    runs-on: ubuntu-latest
     permissions:
       contents: write # GitHub Release の作成に必要
+    outputs:
+      release_id: ${{ steps.create.outputs.release_id }}
+    steps:
+      - name: Create draft release
+        id: create
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          id=$(gh api -X POST "repos/${{ github.repository }}/releases" \
+            -f tag_name="$TAG" \
+            -f name="CoAType $TAG" \
+            -f body="See the assets to download this version and install." \
+            -F draft=true \
+            -q .id)
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: create-release
+    permissions:
+      contents: write # リリースへのアップロードに必要
+      id-token: write # ビルド来歴の証明 (attestation) に必要
+      attestations: write
 
     strategy:
       fail-fast: false
@@ -19,9 +53,11 @@ jobs:
           - os: macos-latest
             rust-target: aarch64-apple-darwin
             args: "--target aarch64-apple-darwin"
+            attest: "src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg,src-tauri/target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz"
           - os: windows-latest
             rust-target: x86_64-pc-windows-msvc
             args: "--target x86_64-pc-windows-msvc"
+            attest: "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe"
 
     runs-on: ${{ matrix.os }}
 
@@ -53,7 +89,7 @@ jobs:
       - name: Install dependencies
         run: npm install
 
-      - name: Build and release (tauri-action)
+      - name: Build and upload (tauri-action)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -70,9 +106,34 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "CoAType ${{ github.ref_name }}"
-          releaseBody: "See the assets to download this version and install."
-          releaseDraft: false
-          prerelease: false
+          releaseId: ${{ needs.create-release.outputs.release_id }}
           args: ${{ matrix.args }}
+
+      # 配布物が「このリポジトリのこのコミットから GitHub Actions でビルドされた」ことの証明。
+      # 利用者は `gh attestation verify <ファイル> -R cotapon/coatype` で確認できる
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ matrix.attest }}
+
+  publish-release:
+    needs: [create-release, release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # リリースの公開に必要
+    steps:
+      - name: Verify assets and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+        run: |
+          api="repos/${{ github.repository }}/releases/$RELEASE_ID"
+          gh api "$api" -q '.assets[].name' | tee assets.txt
+          for pattern in '_aarch64\.dmg$' '\.app\.tar\.gz\.sig$' '-setup\.exe$' '-setup\.exe\.sig$' '^latest\.json$'; do
+            grep -qE -e "$pattern" assets.txt || { echo "::error::missing asset matching $pattern"; exit 1; }
+          done
+          # 自動アップデートの案内 (latest.json) に両 OS が入っていること
+          url=$(gh api "$api" -q '.assets[] | select(.name == "latest.json") | .url')
+          gh api -H "Accept: application/octet-stream" "$url" > latest.json
+          jq -e '.platforms | has("darwin-aarch64") and has("windows-x86_64")' latest.json
+          gh api -X PATCH "$api" -F draft=false -f make_latest=true -q '.html_url'

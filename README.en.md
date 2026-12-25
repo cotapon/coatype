@@ -156,7 +156,13 @@ npm test   # cargo test; HTTP is mocked, no real API calls
 
 Architecture notes and macOS pitfalls are in [CLAUDE.md](CLAUDE.md) and [docs/SPEC.md](docs/SPEC.md) (Japanese). Keyboard monitoring uses a modified copy of [rdev](https://github.com/Narsil/rdev); see [src-tauri/vendor/rdev/COATYPE_CHANGES.md](src-tauri/vendor/rdev/COATYPE_CHANGES.md).
 
-Pushing a `v*` tag runs `release.yml`, which builds a signed and notarized macOS app plus the Windows installer and publishes them (with the updater's `latest.json`) to GitHub Releases.
+Pushing a `v*` tag runs `release.yml`: it builds a signed and notarized macOS app plus the Windows installer into a draft release, and publishes it only after both builds and the updater's `latest.json` are present. If one build fails, nothing is published; re-run it with `gh run rerun <run id> --failed`.
+
+Release assets carry GitHub build provenance attestations (v1.3.1 and later). To check that a download was built from this repository by GitHub Actions:
+
+```bash
+gh attestation verify CoAType_<version>_aarch64.dmg -R cotapon/coatype
+```
 
 ## License
 
